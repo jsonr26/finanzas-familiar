@@ -1,6 +1,6 @@
 // Consultas y comandos de dominio sobre la base de datos.
 import { all, get, run, transaction } from './db.js';
-import { inicioMes, inicioMesSig, claveMes, hoyISO, primeraCuotaPorCorte, activoEnMes, mesAnterior, saldoInicial, montoPrevisto, proyectarMeses, calendarioCuotas, estimarRendimiento, repartir, recalcularTrasAbono, vencimientoEnMes, proyectarPagosPrestamos } from './calc.js';
+import { inicioMes, inicioMesSig, claveMes, hoyISO, primeraCuotaPorCorte, activoEnMes, mesAnterior, saldoInicial, montoPrevisto, proyectarMeses, calendarioCuotas, estimarRendimiento, repartir, recalcularTrasAbono, interesDeAbono, vencimientoEnMes, proyectarPagosPrestamos } from './calc.js';
 
 // --- Personas ------------------------------------------------------------------
 export const personas = (soloActivas = true) =>
@@ -913,8 +913,10 @@ export function cambiarTasaAutoprestamo(id, tasa_mensual) {
 
 /**
  * Abona capital a un préstamo (pago extra, fuera del calendario) ACORTANDO EL PLAZO: la cuota se mantiene y se quitan cuotas
- * del final (`calc.recalcularTrasAbono`). Registra UN movimiento en «Autopréstamo X» (cuenta como ejecutado del mes), devuelve el
- * capital a las cajas que prestaron (en proporción a lo que puso cada una) y guarda las cuotas previas para poder deshacerlo.
+ * del final (`calc.recalcularTrasAbono`). `monto` es capital; se le suma el interés de un mes sobre ese capital
+ * (`calc.interesDeAbono`), como si fuera un abono a la cuota. Registra UN movimiento por capital + interés en «Autopréstamo X»
+ * (cuenta como ejecutado del mes), devuelve el capital a las cajas que prestaron (en proporción a lo que puso cada una), lleva el
+ * interés a la caja de ganancias y guarda las cuotas previas para poder deshacerlo.
  * Si el abono salda el capital, el préstamo queda pagado y su concepto se da de baja desde el mes siguiente.
  */
 function abonarPrestamo({ prestamo_id, monto, fecha, cuenta_id, persona_id, nota }) {
@@ -926,20 +928,23 @@ function abonarPrestamo({ prestamo_id, monto, fecha, cuenta_id, persona_id, nota
   const capital = pend.reduce((t, q) => t + q.capital, 0);
   if (monto > capital + 0.005) throw new Error(`El abono a «${a.nombre}» (${Math.round(monto).toLocaleString('es-CO')}) supera lo que falta por devolver (${Math.round(capital).toLocaleString('es-CO')}).`);
   const nuevo = recalcularTrasAbono({ pendientes: pend, abono: monto, tasaMensual: a.tasa_mensual });
-  const movimiento = guardarMovimiento({ fecha, concepto_id: a.concepto_id, cuenta_id, persona_id, monto, nota: nota || `Abono a capital · ${a.nombre}` });
-  const abonoId = run('INSERT INTO abonos_prestamo (prestamo_id, movimiento_id, fecha, capital, antes) VALUES (?,?,?,?,?)', [prestamo_id, movimiento, fecha, monto, JSON.stringify(pend)]);
+  const interes = interesDeAbono(monto, a.tasa_mensual);
+  const movimiento = guardarMovimiento({ fecha, concepto_id: a.concepto_id, cuenta_id, persona_id, monto: monto + interes, nota: nota || `Abono a capital · ${a.nombre}` });
+  const abonoId = run('INSERT INTO abonos_prestamo (prestamo_id, movimiento_id, fecha, capital, interes, antes) VALUES (?,?,?,?,?,?)', [prestamo_id, movimiento, fecha, monto, interes, JSON.stringify(pend)]);
   const origenes = all('SELECT * FROM autoprestamos_origen WHERE prestamo_id=? ORDER BY caja_id', [prestamo_id]);
   repartir(monto, origenes.map((o) => o.monto)).forEach((parte, i) => {
     if (parte > 0) run(`INSERT INTO cajas_movs (caja_id, fecha, tipo, monto, nota, abono_id) VALUES (?,?,?,?,?,?)`,
       [origenes[i].caja_id, fecha, 'aporte', parte, `Abono a capital · Autopréstamo ${a.nombre}`, abonoId]);
   });
+  if (interes > 0) run(`INSERT INTO cajas_movs (caja_id, fecha, tipo, monto, nota, abono_id) VALUES (?,?,?,?,?,?)`,
+    [cajaGanancias(), fecha, 'aporte', interes, `Interés abono · Autopréstamo ${a.nombre}`, abonoId]);
   nuevo.cuotas.forEach((q, i) => run('UPDATE cuotas SET capital=?, interes=?, valor=? WHERE id=?', [q.capital, q.interes, q.valor, pend[i].id]));
   for (const q of pend.slice(nuevo.cuotas.length)) run('DELETE FROM cuotas WHERE id=?', [q.id]);
   if (!nuevo.cuotas.length) {
     run(`UPDATE autoprestamos SET estado='pagado' WHERE id=?`, [prestamo_id]);
     if (a.concepto_id) darDeBaja(a.concepto_id, inicioMesSig(Number(fecha.slice(0, 4)), Number(fecha.slice(5, 7))));
   }
-  return { movimiento, cuotasAntes: pend.length, cuotasDespues: nuevo.cuotas.length };
+  return { movimiento, interes, cuotasAntes: pend.length, cuotasDespues: nuevo.cuotas.length };
 }
 
 /**
@@ -951,13 +956,13 @@ export function abonarPrestamos({ abonos, fecha }) {
   if (!lista.length) throw new Error('Indica cuánto abonas a al menos un préstamo.');
   return transaction(() => {
     const resultados = lista.map((x) => ({ prestamo_id: x.prestamo_id, monto: x.monto, ...abonarPrestamo({ ...x, fecha, cuenta_id: x.cuenta_id || null }) }));
-    return { total: lista.reduce((t, x) => t + x.monto, 0), resultados };
+    return { capital: lista.reduce((t, x) => t + x.monto, 0), interes: resultados.reduce((t, x) => t + x.interes, 0), total: lista.reduce((t, x) => t + x.monto, 0) + resultados.reduce((t, x) => t + x.interes, 0), resultados };
   });
 }
 
 /** Abonos de un préstamo, del más reciente al más antiguo; `deshacer` marca el único que se puede deshacer (el último). */
 export const abonosPrestamo = (prestamoId) => all(
-  'SELECT id, movimiento_id, fecha, capital FROM abonos_prestamo WHERE prestamo_id=? ORDER BY id DESC', [prestamoId]).map((x, i) => ({ ...x, deshacer: i === 0 }));
+  'SELECT id, movimiento_id, fecha, capital, interes FROM abonos_prestamo WHERE prestamo_id=? ORDER BY id DESC', [prestamoId]).map((x, i) => ({ ...x, deshacer: i === 0 }));
 
 /**
  * Deshace un abono (lo llama `eliminarMovimiento`): solo el último del préstamo y mientras no se haya pagado después alguna de

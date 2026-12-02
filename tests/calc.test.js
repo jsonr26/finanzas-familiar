@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  primeraCuotaPorCorte, recalcularTrasAbono, sugerirAbonos, haceTiempo, iconoGrupo,
+  primeraCuotaPorCorte, recalcularTrasAbono, sugerirAbonos, interesDeAbono, haceTiempo, iconoGrupo,
   iconoCaja,
   esExpresion, evaluarExpresion, formatoDinero,
   normalizar, coincide,
@@ -498,4 +498,11 @@ describe('abonos a autopréstamos', () => {
     expect(r.sobrante).toBe(3000);
     expect(sugerirAbonos(0, ps).asignado).toEqual({ 1: 0, 2: 0, 3: 0 });
   });
+});
+
+it('interesDeAbono: un mes de interés sobre lo abonado, en pesos enteros', () => {
+  expect(interesDeAbono(500_000, 0.02)).toBe(10_000);
+  expect(interesDeAbono(333_333, 0.0212)).toBe(7_067);
+  expect(interesDeAbono(500_000, 0)).toBe(0);
+  expect(interesDeAbono(null, 0.02)).toBe(0);
 });

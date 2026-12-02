@@ -1,5 +1,5 @@
 import * as repo from '../repo.js';
-import { cop, parseMonto, hoyISO, MESES, calendarioCuotas, recalcularTrasAbono, sugerirAbonos, formatoDinero, vencimientoEnMes, eaAMensual, mensualAEa, claveMes, seleccionarCuotasMes } from '../calc.js';
+import { cop, parseMonto, hoyISO, MESES, calendarioCuotas, recalcularTrasAbono, sugerirAbonos, interesDeAbono, formatoDinero, vencimientoEnMes, eaAMensual, mensualAEa, claveMes, seleccionarCuotasMes } from '../calc.js';
 import { NU_TARJETA } from '../referencias.js';
 import { esc, el, formulario, confirmar, alerta, intentar } from '../ui.js';
 import { periodo } from '../periodo.js';
@@ -108,7 +108,7 @@ async function abonar(rerender, soloId = null) {
     titulo: soloId === null ? 'Abonar a capital' : `Abonar a ${lista[0].nombre}`,
     textoOk: 'Registrar abono',
     campos: [
-      { name: 'monto', label: 'Valor a abonar', type: 'money', required: true },
+      { name: 'monto', label: 'Valor a abonar a capital (el interés se suma aparte)', type: 'money', required: true },
       { name: 'criterio', label: 'Cómo repartirlo (sugerencia)', type: 'select', options: [['interes', 'Primero el de mayor interés (ahorra más)'], ['proporcional', 'Proporcional a lo que falta'], ['pequeno', 'Primero el de menor saldo']], value: 'interes' },
       ...lista.map((p) => ({ name: `ab_${p.id}`, label: `«${p.nombre}» · falta ${cop(p.capital_pendiente)} · ${pctTxt(p.tasa_mensual)} % mes · ${p.pend.length} cuotas`, type: 'money', placeholder: '0' })),
       { name: 'fecha', label: 'Fecha del abono', type: 'date', value: hoyISO(), required: true },
@@ -136,11 +136,14 @@ async function abonar(rerender, soloId = null) {
       const efectos = partes.filter((e) => e.m > 0).map(({ p, m }) => {
         if (m > p.capital_pendiente + 0.005) return `<dt>«${esc(p.nombre)}»</dt><dd class="neg">pasa del capital (${cop(p.capital_pendiente)})</dd>`;
         const r = recalcularTrasAbono({ pendientes: p.pend, abono: m, tasaMensual: p.tasa_mensual });
-        return `<dt>«${esc(p.nombre)}» · abono ${cop(m)}</dt><dd>${r.cuotas.length ? `falta ${cop(r.restante)} · ${p.pend.length} → <b>${r.cuotas.length}</b> cuotas` : '<b class="pos">queda pagado ✓</b>'}</dd>`;
+        const i = interesDeAbono(m, p.tasa_mensual);
+        return `<dt>«${esc(p.nombre)}» · capital ${cop(m)}${i ? ` + interés ${cop(i)}` : ''}</dt><dd>${r.cuotas.length ? `falta ${cop(r.restante)} · ${p.pend.length} → <b>${r.cuotas.length}</b> cuotas` : '<b class="pos">queda pagado ✓</b>'}</dd>`;
       }).join('');
-      return `<p style="margin:6px 0">Repartido: <b>${cop(total)}</b> de ${cop(Number.isFinite(monto) ? monto : 0)} · ${estado}</p>${efectos ? `<dl>${efectos}</dl>` : ''}`;
+      const interesTotal = partes.reduce((t, e) => t + (e.m <= e.p.capital_pendiente + 0.005 ? interesDeAbono(e.m, e.p.tasa_mensual) : 0), 0);
+      return `<p style="margin:6px 0">Capital repartido: <b>${cop(total)}</b> de ${cop(Number.isFinite(monto) ? monto : 0)} · ${estado}</p>${efectos ? `<dl>${efectos}</dl>` : ''}
+        ${interesTotal ? `<p style="margin:6px 0">Interés: <b>${cop(interesTotal)}</b> · <b>sale en total ${cop(total + interesTotal)}</b></p>` : ''}`;
     },
-    extra: '<p class="muted">El abono es plata extra: reduce el capital y <b>acorta el plazo</b> (la cuota se mantiene), devuelve el capital a las cajas que prestaron y se registra como un movimiento por préstamo en «Autopréstamo …». Puedes deshacer el último abono de cada préstamo.</p>',
+    extra: '<p class="muted">El abono es plata extra: reduce el capital y <b>acorta el plazo</b> (la cuota se mantiene). Como en una cuota, se cobra también el interés de un mes sobre lo abonado: el capital vuelve a las cajas que prestaron y el interés va a la caja de ganancias. Se registra un movimiento (capital + interés) por préstamo en «Autopréstamo …». Puedes deshacer el último abono de cada préstamo.</p>',
   });
   if (!v) return;
   await intentar(() => {
@@ -291,7 +294,7 @@ export default {
             <button class="primary" data-edit data-pagar disabled>Registrar pago</button></div>`
           : '<p class="muted">Sin cuotas pendientes. 🎉</p>'}
         ${p.abonos.length ? `<details open><summary>Abonos a capital (${p.abonos.length} · ${cop(p.abonos.reduce((t, x) => t + x.capital, 0))})</summary><table><tbody>${p.abonos.map((x) => `<tr><td>${esc(x.fecha)}</td>
-          <td class="num"><b>${cop(x.capital)}</b></td><td class="num" data-edit>${x.deshacer ? `<button class="link danger" data-deshacer="${x.movimiento_id}">Deshacer</button>` : ''}</td></tr>`).join('')}</tbody></table>
+          <td class="num"><b>${cop(x.capital)}</b>${x.interes ? ` <span class="muted">+ ${cop(x.interes)} de interés</span>` : ''}</td><td class="num" data-edit>${x.deshacer ? `<button class="link danger" data-deshacer="${x.movimiento_id}">Deshacer</button>` : ''}</td></tr>`).join('')}</tbody></table>
           <p class="muted">Solo se puede deshacer el último abono de cada préstamo (y mientras no se haya pagado después alguna de sus cuotas).</p></details>` : ''}
         ${p.pagadas ? `<details><summary>Cuotas pagadas (${p.pagadas})</summary><table><tbody>${p.cuotas.filter((q) => q.movimiento_id).map((q) => `<tr><td>${esc(q.fecha_pago_real)}</td>
           <td><span class="chip">${q.numero}/${p.plazo}</span></td><td class="num">${cop(q.valor)}</td></tr>`).join('')}</tbody></table>

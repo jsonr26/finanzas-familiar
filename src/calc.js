@@ -235,6 +235,9 @@ export function calendarioCuotas({ monto, cuotas, tasaMensual = 0, anio, mes }) 
   return out;
 }
 
+/** Interés que se cobra con un abono a capital: un mes sobre lo abonado (el que ese capital habría generado hasta la próxima cuota). */
+export const interesDeAbono = (capital, tasaMensual) => Math.round((capital || 0) * (tasaMensual || 0));
+
 /**
  * Cuotas que quedan al abonar capital a un préstamo, ACORTANDO EL PLAZO: la cuota se mantiene (la menor cantidad de cuotas
  * cuya cuota fija no pase de la actual) y se eliminan cuotas del final. pendientes: [{capital, valor, vencimiento}] en orden.

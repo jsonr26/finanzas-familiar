@@ -482,6 +482,24 @@ describe('repo', () => {
         expect(repo.abonosPrestamo(id)).toMatchObject([{ capital: 400_000, deshacer: true }]);
       });
 
+      it('con tasa, el abono cobra un mes de interés sobre lo abonado: sale capital + interés y el interés va a ganancias', () => {
+        const cta = repo.guardarCuenta({ nombre: 'Banco', saldo_inicial: 5_000_000 });
+        const id = crear({ tasa_mensual: 0.02, plazo: 12 });
+        const antes = { a: cajaSaldo(a), b: cajaSaldo(b) };
+        const r = repo.abonarPrestamos({ fecha: '2026-11-10', abonos: [{ prestamo_id: id, monto: 500_000, cuenta_id: cta }] });
+        expect(r).toMatchObject({ capital: 500_000, interes: 10_000, total: 510_000 });
+        expect(repo.movimientosMes(2026, 11).find((m) => m.concepto === 'Autopréstamo Carro').monto).toBe(510_000);
+        expect(repo.saldosCuentas(2026, 11).total).toBe(5_000_000 - 510_000);
+        expect([cajaSaldo(a) - antes.a, cajaSaldo(b) - antes.b]).toEqual([300_000, 200_000]);   // solo capital a las cajas de origen
+        const gan = repo.cajas().find((c) => c.nombre === 'Ganancias autopréstamos');
+        expect(gan.saldo).toBe(10_000);
+        expect(repo.abonosPrestamo(id)).toMatchObject([{ capital: 500_000, interes: 10_000 }]);
+        // deshacer devuelve todo, incluido el interés
+        repo.eliminarMovimiento(repo.abonosPrestamo(id)[0].movimiento_id);
+        expect(repo.cajas().find((c) => c.nombre === 'Ganancias autopréstamos').saldo).toBe(0);
+        expect(repo.saldosCuentas(2026, 11).total).toBe(5_000_000);
+      });
+
       it('con interés mantiene la cuota (o la baja un poco) y reduce el número de cuotas', () => {
         const id = crear({ tasa_mensual: 0.02, plazo: 12 });
         const cuota = pendientes(id)[0].valor;

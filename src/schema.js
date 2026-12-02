@@ -274,4 +274,8 @@ export const MIGRATIONS = [
   );
   ALTER TABLE cajas_movs ADD COLUMN abono_id INTEGER REFERENCES abonos_prestamo(id);
   `,
+  // v21: el abono a capital también cobra el interés de un mes sobre lo abonado (va a la caja de ganancias)
+  `
+  ALTER TABLE abonos_prestamo ADD COLUMN interes REAL NOT NULL DEFAULT 0;
+  `,
 ];
