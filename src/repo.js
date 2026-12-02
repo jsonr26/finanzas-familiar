@@ -215,10 +215,12 @@ export const financiadoMes = (anio, mes) => get(
 // --- Presupuesto ---------------------------------------------------------------------
 /**
  * Todos los conceptos de gasto con lo previsto y lo ejecutado del mes. Previsto = ajuste del mes
- * (tabla presupuesto) o, si no hay, el monto base del concepto cuando aplica ese mes. n_mov cuenta
+ * (tabla presupuesto) o, si no hay, el monto base del concepto cuando aplica ese mes. Las cuotas de tarjeta que cubren
+ * un concepto cuentan como ejecutado de ese concepto al pagarse (y se restan, en previsto y ejecutado, de «Tarjeta X»). n_mov cuenta
  * los movimientos del mes (sirve para saber si un pago ya se hizo).
  */
 export function gastosMes(anio, mes) {
+  const ini = inicioMes(anio, mes), sig = inicioMesSig(anio, mes);
   return all(
     `SELECT c.id, c.nombre, c.grupo, c.categoria, c.tipo, c.activo, c.fecha_baja, c.presupuestado, c.monto_estimado,
             c.periodicidad, c.cada_meses, c.quincenal, c.fecha_pago, p.nombre AS responsable, pr.monto AS ajuste,
@@ -232,6 +234,16 @@ export function gastosMes(anio, mes) {
             (SELECT SUM(q.valor * cc.monto / ct.monto) FROM compras_cubre cc JOIN compras_tarjeta ct ON ct.id = cc.compra_id
                JOIN cuotas_tarjeta q ON q.compra_id = ct.id
               WHERE cc.concepto_id = c.id AND q.anio = ? AND q.mes = ?) AS cubierto_tarjeta,
+            (SELECT SUM(q.valor * cc.monto / ct.monto) FROM compras_cubre cc JOIN compras_tarjeta ct ON ct.id = cc.compra_id
+               JOIN cuotas_tarjeta q ON q.compra_id = ct.id JOIN movimientos m ON m.id = q.movimiento_id
+              WHERE cc.concepto_id = c.id AND m.fecha >= ? AND m.fecha < ?) AS cubierto_pagado,
+            (SELECT SUM(q.valor * (SELECT COALESCE(SUM(cc.monto), 0) FROM compras_cubre cc WHERE cc.compra_id = ct.id) / ct.monto)
+               FROM tarjetas t JOIN compras_tarjeta ct ON ct.tarjeta_id = t.id JOIN cuotas_tarjeta q ON q.compra_id = ct.id
+              WHERE t.concepto_id = c.id AND q.anio = ? AND q.mes = ?) AS cubre_otros_mes,
+            (SELECT SUM(q.valor * (SELECT COALESCE(SUM(cc.monto), 0) FROM compras_cubre cc WHERE cc.compra_id = ct.id) / ct.monto)
+               FROM tarjetas t JOIN compras_tarjeta ct ON ct.tarjeta_id = t.id JOIN cuotas_tarjeta q ON q.compra_id = ct.id
+               JOIN movimientos m ON m.id = q.movimiento_id
+              WHERE t.concepto_id = c.id AND m.fecha >= ? AND m.fecha < ?) AS cubre_otros_pagado,
             COALESCE(e.total, 0) AS ejecutado, COALESCE(e.n, 0) AS n_mov
        FROM conceptos c
        LEFT JOIN personas p ON p.id = c.responsable_id
@@ -240,8 +252,12 @@ export function gastosMes(anio, mes) {
        LEFT JOIN presupuesto pr ON pr.concepto_id = c.id AND pr.anio = ? AND pr.mes = ?
       WHERE c.tipo IN ('gasto_fijo', 'gasto_variable')
       ORDER BY c.grupo, c.nombre`,
-    [anio, mes, claveMes(anio, mes), anio, mes, inicioMes(anio, mes), inicioMesSig(anio, mes), anio, mes],
-  ).map((f) => ({ ...f, cubierto: f.cubierto_tarjeta || 0, previsto: montoPrevisto(f, anio, mes) }));
+    [anio, mes, claveMes(anio, mes), anio, mes, ini, sig, anio, mes, ini, sig, ini, sig, anio, mes],
+  ).map((f) => ({
+    ...f, cubierto: f.cubierto_tarjeta || 0, previsto: montoPrevisto(f, anio, mes),
+    // lo que cubren cuotas de tarjeta ya pagadas se ejecuta en el concepto cubierto y se descuenta de «Tarjeta X» (el dinero cuenta una vez)
+    ejecutado: Math.round((f.ejecutado + (f.cubierto_pagado || 0) - (f.cubre_otros_pagado || 0)) * 100) / 100,
+  }));
 }
 
 /**

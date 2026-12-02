@@ -328,20 +328,22 @@ describe('proyección de pagos de autopréstamos', () => {
 
 describe('conceptos cubiertos con tarjeta', () => {
   const c = { periodicidad: 'mensual', presupuestado: 1, monto_estimado: 100, quincenal: 0 };
-  it('el previsto baja por lo que cubren las cuotas, sin pasar de cero', () => {
-    expect(montoPrevisto({ ...c, cubierto_tarjeta: 40 }, 2026, 10)).toBe(60);
-    expect(montoPrevisto({ ...c, cubierto_tarjeta: 100 }, 2026, 10)).toBe(0);
-    expect(montoPrevisto({ ...c, cubierto_tarjeta: 250 }, 2026, 10)).toBe(0);
-    expect(montoPrevisto({ ...c, cubierto_tarjeta: null }, 2026, 10)).toBe(100);
-    expect(montoPrevisto({ ...c, ajuste: 300, cubierto_tarjeta: 100 }, 2026, 10)).toBe(200); // también sobre un ajuste manual
+  it('lo que cubren las cuotas NO baja el previsto del concepto; en la tarjeta se descuenta lo que cubre de otros', () => {
+    expect(montoPrevisto({ ...c, cubierto_tarjeta: 40 }, 2026, 10)).toBe(100);
+    expect(montoPrevisto({ ...c, ajuste: 300, cubierto_tarjeta: 100 }, 2026, 10)).toBe(300);
+    const tarjeta = { periodicidad: 'mensual', cuotas_mes: 400 };
+    expect(montoPrevisto({ ...tarjeta, cubre_otros_mes: 100 }, 2026, 10)).toBe(300);
+    expect(montoPrevisto({ ...tarjeta, cubre_otros_mes: null }, 2026, 10)).toBe(400);
+    expect(montoPrevisto({ ...tarjeta, cubre_otros_mes: 900 }, 2026, 10)).toBe(0);
   });
-  it('Por pagar: cubierto del todo no es pendiente; cubierto en parte queda con el saldo', () => {
+  it('Por pagar: cubierto del todo no es pendiente; cubierto en parte queda con el saldo; la tarjeta paga sus cuotas completas', () => {
     const fila = { id: 1, nombre: 'Internet', activo: 1, periodicidad: 'mensual', cada_meses: 1, quincenal: 0, fecha_pago: '2026-01-15', n_mov: 0 };
-    const con = (cubierto_tarjeta, previsto) => pendientesDePago([{ ...fila, cubierto_tarjeta, previsto }], 2026, 10, '2026-10-01').map((p) => p.monto_pago);
+    const con = (cubierto_tarjeta, previsto, extra = {}) => pendientesDePago([{ ...fila, cubierto_tarjeta, previsto, ...extra }], 2026, 10, '2026-10-01').map((p) => p.monto_pago);
     expect(con(0, 100)).toEqual([100]);
-    expect(con(40, 60)).toEqual([60]);
-    expect(con(100, 0)).toEqual([]);
+    expect(con(40, 100)).toEqual([60]);
+    expect(con(100, 100)).toEqual([]);
     expect(con(null, 0)).toEqual([]);    // sin monto previsto no hay nada que pagar
+    expect(con(null, 300, { cuotas_mes: 400, cubre_otros_mes: 100 })).toEqual([400]);   // el previsto de la tarjeta es 300, pero se pagan 400
   });
   it('Por pagar no muestra obligaciones con previsto 0 (sin monto, ajuste de 0 o quincenales en 0)', () => {
     const fila = { id: 1, nombre: 'Agua', activo: 1, periodicidad: 'mensual', cada_meses: 1, quincenal: 0, fecha_pago: '2026-01-15', n_mov: 0 };

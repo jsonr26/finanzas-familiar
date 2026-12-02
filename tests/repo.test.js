@@ -889,21 +889,37 @@ describe('repo', () => {
     const pend = (c, m) => pendientesDePago(repo.gastosMes(2026, m), 2026, m, '2026-10-01').filter((p) => p.id === c).map((p) => p.monto_pago);
     const compra = (monto, cubre, extra = {}) => repo.guardarCompra({ tarjeta_id: t, fecha: '2026-10-03', descripcion: 'X', monto, num_cuotas: 1, cubre, ...extra });
 
-    it('una cuota que vence en el mes cubre el concepto: baja el previsto y deja de estar pendiente', () => {
+    it('una cuota que vence en el mes cubre el concepto: conserva su previsto, deja de estar pendiente y se ejecuta al pagar', () => {
       expect([fila(internet, 10).previsto, pend(internet, 10)]).toEqual([100, [100]]);
       compra(100, [{ concepto_id: internet, monto: 100 }]);
-      expect(fila(internet, 10)).toMatchObject({ previsto: 0, cubierto: 100 });
+      expect(fila(internet, 10)).toMatchObject({ previsto: 100, ejecutado: 0, cubierto: 100 });
       expect(pend(internet, 10)).toEqual([]);
       expect(pend(internet, 11)).toEqual([100]);
       const tarjeta = repo.tarjetas()[0].concepto_id;
-      expect(fila(tarjeta, 10).previsto).toBe(100);
-      expect(repo.resumenPresupuesto(2026, 10).previsto).toBe(100 + 50);   // Internet 0 + Agua 50 + Tarjeta 100
+      expect(fila(tarjeta, 10)).toMatchObject({ previsto: 0, ejecutado: 0 });          // sus 100 de cuotas son del concepto cubierto
+      expect(pend(tarjeta, 10)).toEqual([]);   // (sin fecha de pago no sale; lo que se paga son las cuotas reales)
+      expect(repo.resumenPresupuesto(2026, 10).previsto).toBe(100 + 50);   // Internet 100 + Agua 50 + Tarjeta 0
+      // al pagar la cuota, el ejecutado pasa del concepto de la tarjeta al concepto cubierto
+      repo.pagarCuotas({ ids: repo.cuotasPendientes(t).map((q) => q.id), fecha: '2026-10-20', concepto_id: tarjeta });
+      expect(fila(internet, 10)).toMatchObject({ previsto: 100, ejecutado: 100 });
+      expect(fila(tarjeta, 10)).toMatchObject({ previsto: 0, ejecutado: 0 });
+      expect(repo.resumenPresupuesto(2026, 10).ejecutado).toBe(100);                   // una sola vez
+    });
+
+    it('la tarjeta mezcla cuotas que cubren y cuotas propias: solo lo cubierto pasa al concepto', () => {
+      compra(100, [{ concepto_id: internet, monto: 60 }]);
+      compra(300, []);
+      const tarjeta = repo.tarjetas()[0].concepto_id;
+      expect(fila(tarjeta, 10).previsto).toBe(340);                                    // 400 de cuotas − 60 cubiertos
+      repo.pagarCuotas({ ids: repo.cuotasPendientes(t).map((q) => q.id), fecha: '2026-10-20', concepto_id: tarjeta });
+      expect([fila(tarjeta, 10).ejecutado, fila(internet, 10).ejecutado]).toEqual([340, 60]);
+      expect(repo.resumenPresupuesto(2026, 10).ejecutado).toBe(400);
     });
 
     it('una compra cubre varios conceptos, cada uno con su parte', () => {
       compra(120, [{ concepto_id: internet, monto: 90 }, { concepto_id: agua, monto: 30 }]);
-      expect([fila(internet, 10).previsto, fila(agua, 10).previsto]).toEqual([10, 20]);
-      expect([pend(internet, 10), pend(agua, 10)]).toEqual([[10], [20]]);
+      expect([fila(internet, 10).previsto, fila(agua, 10).previsto]).toEqual([100, 50]);   // el previsto no baja
+      expect([pend(internet, 10), pend(agua, 10)]).toEqual([[10], [20]]);                   // pero lo pendiente sí
       const c = repo.comprasTarjeta(t)[0];
       expect(c.cubre.map((x) => [x.nombre, x.monto])).toEqual([['Agua', 30], ['Internet', 90]]);
     });
@@ -919,23 +935,23 @@ describe('repo', () => {
 
     it('varias compras sobre el mismo concepto se suman, y cubrir en parte deja el saldo', () => {
       compra(60, [{ concepto_id: internet, monto: 60 }]);
-      expect([fila(internet, 10).previsto, pend(internet, 10)]).toEqual([40, [40]]);
+      expect([fila(internet, 10).previsto, pend(internet, 10)]).toEqual([100, [40]]);
       compra(30, [{ concepto_id: internet, monto: 30 }]);
-      expect(fila(internet, 10).previsto).toBe(10);
+      expect(pend(internet, 10)).toEqual([10]);
     });
 
     it('editar reemplaza los vínculos; sin `cubre` los conserva; quitar la compra los deshace', () => {
       const id = compra(100, [{ concepto_id: internet, monto: 100 }]);
       const base = { id, fecha: '2026-10-03', descripcion: 'X', num_cuotas: 1, tasa_mensual: 0 };
       repo.actualizarCompra({ ...base, monto: 100 });                                   // no toca los vínculos
-      expect(fila(internet, 10).previsto).toBe(0);
+      expect(pend(internet, 10)).toEqual([]);
       repo.actualizarCompra({ ...base, monto: 100, cubre: [{ concepto_id: agua, monto: 40 }] });
-      expect([fila(internet, 10).previsto, fila(agua, 10).previsto]).toEqual([100, 10]);
+      expect([pend(internet, 10), pend(agua, 10)]).toEqual([[100], [10]]);
       repo.actualizarCompra({ ...base, monto: 100, cubre: [] });
-      expect(fila(agua, 10).previsto).toBe(50);
+      expect(pend(agua, 10)).toEqual([50]);
       repo.actualizarCompra({ ...base, monto: 100, cubre: [{ concepto_id: internet, monto: 100 }] });
       repo.eliminarCompra(id);
-      expect(fila(internet, 10).previsto).toBe(100);
+      expect(pend(internet, 10)).toEqual([100]);
       expect(get('SELECT COUNT(*) AS n FROM compras_cubre').n).toBe(0);                // se fueron con la compra
     });
 

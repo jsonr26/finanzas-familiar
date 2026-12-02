@@ -33,7 +33,7 @@ function filaPresupuesto(f) {
   const pct = f.previsto ? Math.round((f.ejecutado / f.previsto) * 100) : null;
   const dif = f.previsto - f.ejecutado;
   return `<tr data-q="${esc(`${f.grupo ?? ''} ${f.nombre}`)}">
-    <td>${esc(f.nombre)}${f.categoria === 'Ahorro' ? ' <span class="tag ahorro">🐷 Ahorro</span>' : ''}${f.ajuste !== null ? ' <span class="chip" title="Ajustado solo para este mes">ajustado</span>' : ''}${f.cubierto ? ` <span class="tag ahorro" title="Ese valor se paga con cuotas de tarjeta y se cuenta en «Tarjeta X»">💳 ${cop(f.cubierto)} con tarjeta</span>` : ''}</td>
+    <td>${esc(f.nombre)}${f.categoria === 'Ahorro' ? ' <span class="tag ahorro">🐷 Ahorro</span>' : ''}${f.ajuste !== null ? ' <span class="chip" title="Ajustado solo para este mes">ajustado</span>' : ''}${f.cubierto ? ` <span class="tag ahorro" title="Esta parte se paga con cuotas de tarjeta: cuenta como ejecutada cuando pagas esas cuotas (y se descuenta de «Tarjeta X»)">💳 ${cop(f.cubierto)} con tarjeta</span>` : ''}</td>
     <td class="num">${f.previsto ? cop(f.previsto) : '—'}</td>
     <td class="num">${cop(f.ejecutado)}</td>
     <td class="celda-progreso"><div class="progreso est-${estado}"><i style="width:${f.previsto ? Math.min(100, pct) : f.ejecutado ? 100 : 0}%"></i></div>

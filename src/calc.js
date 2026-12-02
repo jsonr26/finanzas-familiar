@@ -125,15 +125,21 @@ export function activoEnMes({ activo, fecha_baja: baja }, anio, mes) {
   return !!baja && claveMes(anio, mes) < baja.slice(0, 7);
 }
 
-/** Monto previsto del mes: el ajuste de ese mes; si no, las cuotas de tarjeta que vencen ese mes; si no, el monto base cuando el concepto aplica. */
+/**
+ * Monto previsto del mes: el ajuste de ese mes; si no, las cuotas de tarjeta que vencen ese mes; si no, el monto base cuando el concepto aplica.
+ * Lo que cubren cuotas de tarjeta NO baja el previsto del concepto cubierto (cuenta como ejecutado al pagarse); en cambio, en la
+ * tarjeta se descuenta lo que sus cuotas cubren de otros conceptos (`cubre_otros_mes`) para que el total no cuente dos veces.
+ */
 export function montoPrevisto(c, anio, mes) {
   if (!activoEnMes(c, anio, mes)) return 0;
-  if (c.cuotas_mes !== null && c.cuotas_mes !== undefined && (c.ajuste === null || c.ajuste === undefined)) return c.cuotas_mes; // tarjeta o préstamo: cuotas que vencen en el mes
-  const base = c.ajuste !== null && c.ajuste !== undefined ? c.ajuste
+  if (c.cuotas_mes !== null && c.cuotas_mes !== undefined && (c.ajuste === null || c.ajuste === undefined)) return Math.max(0, c.cuotas_mes - (c.cubre_otros_mes || 0)); // tarjeta o préstamo: cuotas que vencen en el mes
+  return c.ajuste !== null && c.ajuste !== undefined ? c.ajuste
     : c.presupuestado && aplicaEnMes(c, anio, mes) ? (c.monto_estimado || 0) * (c.quincenal ? 2 : 1) : 0;
-  // lo que ya cubren cuotas de tarjeta ligadas al concepto no se vuelve a contar: ese dinero está en «Tarjeta X»
-  return Math.max(0, base - (c.cubierto_tarjeta || 0));
 }
+
+/** Lo que hay que pagar de verdad en el mes: las cuotas completas de una tarjeta, o el previsto menos lo que ya cubre la tarjeta. */
+const montoAPagar = (f) => (f.cuotas_mes !== null && f.cuotas_mes !== undefined && (f.ajuste === null || f.ajuste === undefined)
+  ? f.cuotas_mes : Math.max(0, (f.previsto || 0) - (f.cubierto_tarjeta || 0)));
 
 /** ok < 80 % · alerta 80–100 % · excedido > 100 % · sin = gastado sin presupuesto. En ahorro, llegar a la meta es lo bueno. */
 export function estadoPresupuesto(previsto, ejecutado, categoria = 'Gasto') {
@@ -181,7 +187,7 @@ export function pendientesDePago(filas, anio, mes, hoy = hoyISO()) {
   const pagos = [];
   for (const f of filas) {
     if (!activoEnMes(f, anio, mes) || !aplicaEnMes(f, anio, mes)) continue;
-    const previsto = f.previsto || 0;
+    const previsto = montoAPagar(f);
     if (f.quincenal) {
       // dos pagos fijos (15 y último día); faltan 2 − movimientos del mes, siempre los últimos
       const fechas = [`${anio}-${pad2(mes)}-15`, `${anio}-${pad2(mes)}-${pad2(diasDelMes(anio, mes))}`];
