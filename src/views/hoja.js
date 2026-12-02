@@ -52,7 +52,7 @@ export default {
       <div class="hoja-formula"><span class="hoja-ref" id="h-ref">A1</span><input id="h-in" data-edit autocomplete="off" placeholder="Escribe un valor o una fórmula: =SUMA(A1:A5), =B2*1.200.000 …" aria-label="Contenido de la celda"></div>
       <div class="hoja-scroll" data-nocopiar data-norerender tabindex="0" id="h-grid" aria-label="Hoja de cálculo"></div>
       <div class="hoja-estado" id="h-estado"></div>
-      <p class="muted hoja-ayuda">Fórmulas: <code>=A1+B2*3</code>, <code>=SUMA(A1:A5)</code>, <code>PROMEDIO</code>, <code>MIN</code>, <code>MAX</code>, <code>CONTAR</code>, <code>REDONDEAR(x;2)</code>, <code>%</code> y <code>^</code>. Números como en el resto de la app (punto = miles, coma = decimal); separa argumentos con <code>;</code>. Selecciona varias celdas arrastrando o con Shift; copia (Ctrl C) y pega desde/hacia Excel.</p>
+      <p class="muted hoja-ayuda">Fórmulas: <code>=A1+B2*3</code>, <code>=SUMA(A1:A5)</code>, <code>PROMEDIO</code>, <code>MIN</code>, <code>MAX</code>, <code>CONTAR</code>, <code>REDONDEAR(x;2)</code>, <code>%</code> y <code>^</code>. Números como en el resto de la app (punto = miles, coma = decimal); separa argumentos con <code>;</code>. <b>Al escribir una fórmula, haz clic en una celda (o arrastra sobre varias) para insertar su referencia</b>, por ejemplo <code>=</code> clic en A1, <code>+</code>, clic en A2. Selecciona varias celdas arrastrando o con Shift; copia (Ctrl C) y pega desde/hacia Excel.</p>
     </div>`);
 
     // --- Datos y cálculo ---
@@ -144,7 +144,7 @@ export default {
     const cerrarEdicion = (guardar, mover = null) => {
       if (!editando) return;
       const { f, c } = editando, inp = tds[f][c].querySelector('input');
-      editando = null;
+      editando = null; punto = null; limpiarMarcas();
       const texto = inp ? inp.value : crudo(f, c);
       tds[f][c].textContent = '';
       if (guardar) fijar(f, c, texto.trim() === '' ? '' : texto);
@@ -169,12 +169,56 @@ export default {
         else e.stopPropagation();
       };
       inp.onblur = () => cerrarEdicion(true);
-      inp.oninput = () => { if (document.activeElement === inp) inFormula.value = inp.value; };
+      inp.oninput = () => { punto = null; if (document.activeElement === inp) inFormula.value = inp.value; };
+    };
+
+    // --- Apuntar y hacer clic: con una fórmula en edición, un clic (o arrastre) en una celda inserta su referencia ---
+    let punto = null;   // última referencia insertada { inp, ini, fin }: otro clic la reemplaza, como en Excel
+    const marcadas = [];
+    const limpiarMarcas = () => { marcadas.splice(0).forEach((td) => td.classList.remove('ref')); };
+    const marcar = (a, b) => {
+      limpiarMarcas();
+      for (let f = Math.min(a.f, b.f); f <= Math.max(a.f, b.f); f++) for (let c = Math.min(a.c, b.c); c <= Math.max(a.c, b.c); c++) { tds[f][c].classList.add('ref'); marcadas.push(tds[f][c]); }
+    };
+    /** El campo donde se está escribiendo una fórmula (la celda o la barra de fórmulas), o null. */
+    const editorFormula = () => {
+      const inp = editando ? tds[editando.f][editando.c].querySelector('input') : document.activeElement === inFormula ? inFormula : null;
+      return inp && inp.value.trim().startsWith('=') ? inp : null;
+    };
+    const puedeApuntar = (inp) => {
+      if (punto && punto.inp === inp && inp.selectionStart === punto.fin && inp.selectionEnd === punto.fin) return true;
+      const antes = inp.value.slice(0, inp.selectionStart).trimEnd();
+      return antes !== '' && '=+-*/(;,^'.includes(antes.at(-1));   // tras un operador, paréntesis o «;» toca una referencia
+    };
+    const ponerRef = (inp, texto, reemplazar) => {
+      const ini = reemplazar ? punto.ini : inp.selectionStart, fin = reemplazar ? punto.fin : inp.selectionEnd;
+      inp.value = inp.value.slice(0, ini) + texto + inp.value.slice(fin);
+      const nuevoFin = ini + texto.length;
+      inp.setSelectionRange(nuevoFin, nuevoFin);
+      punto = { inp, ini, fin: nuevoFin };
+      if (inp !== inFormula) inFormula.value = inp.value; else if (editando) tds[editando.f][editando.c].querySelector('input').value = inp.value;
+    };
+    const apuntar = (inp, td) => {
+      const a = { f: Number(td.dataset.f), c: Number(td.dataset.c) };
+      const texto = (b) => (a.f === b.f && a.c === b.c ? refDe(a.f, a.c) : `${refDe(Math.min(a.f, b.f), Math.min(a.c, b.c))}:${refDe(Math.max(a.f, b.f), Math.max(a.c, b.c))}`);
+      ponerRef(inp, texto(a), !!(punto && punto.inp === inp && inp.selectionStart === punto.fin));
+      marcar(a, a);
+      const mover = (ev) => {
+        const t = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('td');
+        if (!t || !grid.contains(t)) return;
+        const b = { f: Number(t.dataset.f), c: Number(t.dataset.c) };
+        ponerRef(inp, texto(b), true);
+        marcar(a, b);
+      };
+      const soltar = () => { window.removeEventListener('mousemove', mover); window.removeEventListener('mouseup', soltar); };
+      window.addEventListener('mousemove', mover); window.addEventListener('mouseup', soltar);
     };
 
     grid.addEventListener('mousedown', (e) => {
       const td = e.target.closest('td'), th = e.target.closest('th');
       if (td && td.querySelector('input')) return;
+      const fe = td ? editorFormula() : null;
+      if (fe && puedeApuntar(fe)) { e.preventDefault(); apuntar(fe, td); return; }   // sigue escribiendo la fórmula, sin cambiar de celda
       if (editando) cerrarEdicion(true);
       if (td) {
         e.preventDefault();
@@ -225,11 +269,12 @@ export default {
     });
 
     // barra de fórmula = otra forma de editar la celda activa
+    inFormula.oninput = () => { punto = null; };
     inFormula.onkeydown = (e) => {
       if (e.key === 'Enter') { e.preventDefault(); fijar(sel.b.f, sel.b.c, inFormula.value.trim()); grid.focus({ preventScroll: true }); ir(sel.b.f + 1, sel.b.c); }
       else if (e.key === 'Escape') { inFormula.value = crudo(sel.b.f, sel.b.c); grid.focus({ preventScroll: true }); }
     };
-    inFormula.onblur = () => { if (inFormula.value.trim() !== crudo(sel.b.f, sel.b.c)) fijar(sel.b.f, sel.b.c, inFormula.value.trim()); };
+    inFormula.onblur = () => { punto = null; limpiarMarcas(); if (inFormula.value.trim() !== crudo(sel.b.f, sel.b.c)) fijar(sel.b.f, sel.b.c, inFormula.value.trim()); };
 
     // --- Formato ---
     node.querySelector('#h-b').onclick = () => { const r = rango(); const todos = (() => { for (let f = r.f1; f <= r.f2; f++) for (let c = r.c1; c <= r.c2; c++) if (!fmt(f, c).b) return false; return true; })(); formatear((x) => { x.b = !todos; }); grid.focus({ preventScroll: true }); };

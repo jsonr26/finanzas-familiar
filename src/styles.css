@@ -395,3 +395,4 @@ table.hoja td:has(input) { padding:0; overflow:visible; }
 .hoja-edit { width:100%; height:100%; box-sizing:border-box; border:0; border-radius:0; padding:0 8px; font-size:13.5px; background:var(--card); color:var(--ink); box-shadow:none !important; }
 .hoja-estado { display:flex; gap:18px; padding:8px 4px; font-size:13.5px; min-height:20px; }
 .hoja-ayuda { font-size:12.5px; margin-top:4px; }
+table.hoja td.ref { outline:2px dashed var(--c-fijo); outline-offset:-2px; background-image:linear-gradient(color-mix(in srgb, var(--c-fijo) 14%, transparent), color-mix(in srgb, var(--c-fijo) 14%, transparent)); }
