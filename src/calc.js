@@ -150,6 +150,21 @@ export function vencimientoEnMes(fechaPago, anio, mes) {
 }
 
 /**
+ * Mes (AAAA-MM-01) en que vence la primera cuota de una compra según el corte y el pago de la tarjeta: una compra hecha
+ * hasta el día de corte entra en el extracto que cierra ese mes; después, en el del mes siguiente. El pago cae el
+ * mismo mes del corte si su día es posterior al del corte, y si no, al mes siguiente. Sin fecha de corte devuelve null.
+ */
+export function primeraCuotaPorCorte(fechaCompra, fechaCorte, fechaPago = null) {
+  if (!fechaCompra || !fechaCorte) return null;
+  const [a, m, d] = fechaCompra.split('-').map(Number);
+  const diaCorte = Number(fechaCorte.slice(8, 10)), diaPago = fechaPago ? Number(fechaPago.slice(8, 10)) : null;
+  let anio = a, mes = m;
+  if (d > Math.min(diaCorte, diasDelMes(a, m))) ({ anio, mes } = mes === 12 ? { anio: a + 1, mes: 1 } : { anio: a, mes: m + 1 });
+  if (diaPago !== null && diaPago <= diaCorte) ({ anio, mes } = mes === 12 ? { anio: anio + 1, mes: 1 } : { anio, mes: mes + 1 });
+  return inicioMes(anio, mes);
+}
+
+/**
  * Conceptos con fecha de pago que aún no tienen ningún movimiento en el mes, con su estado:
  * vencido (ya pasó), proximo (en 7 días o menos) o pendiente. Para meses pasados no se calcula,
  * porque el catálogo no guarda desde cuándo existe cada concepto.

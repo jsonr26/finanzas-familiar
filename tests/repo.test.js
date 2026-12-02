@@ -167,6 +167,27 @@ describe('repo', () => {
     expect(repo.tarjetas()[0].pendiente).toBe(1000);
   });
 
+  it('tarjeta: la fecha de corte se guarda, se cambia, se borra y se valida', () => {
+    const t = repo.crearTarjeta({ nombre: 'Visa', fecha_corte: '2026-01-15' });
+    expect(repo.tarjetas()[0].fecha_corte).toBe('2026-01-15');
+    repo.actualizarTarjeta({ id: t, nombre: 'Visa', fecha_corte: '2026-01-28' });
+    expect(repo.tarjetas()[0].fecha_corte).toBe('2026-01-28');
+    repo.actualizarTarjeta({ id: t, nombre: 'Visa', fecha_corte: '' });
+    expect(repo.tarjetas()[0].fecha_corte).toBeNull();
+    expect(() => repo.actualizarTarjeta({ id: t, nombre: 'Visa', fecha_corte: '15/01' })).toThrow(/fecha de corte/);
+  });
+
+  it('compra sin 1ª cuota explícita usa el corte de la tarjeta; con ella, la respeta', () => {
+    const t = repo.crearTarjeta({ nombre: 'Visa', fecha_pago: '2026-01-30', fecha_corte: '2026-01-15' });
+    const mesDe = (id) => repo.comprasTarjeta(t).find((c) => c.id === id).proxima;
+    expect(mesDe(repo.guardarCompra({ tarjeta_id: t, fecha: '2026-12-10', descripcion: 'A', monto: 100, num_cuotas: 1 }))).toBe(202612);
+    expect(mesDe(repo.guardarCompra({ tarjeta_id: t, fecha: '2026-12-20', descripcion: 'B', monto: 100, num_cuotas: 1 }))).toBe(202701);
+    expect(mesDe(repo.guardarCompra({ tarjeta_id: t, fecha: '2026-12-20', descripcion: 'C', monto: 100, num_cuotas: 1, primera: '2027-03-01' }))).toBe(202703);
+    const sin = repo.crearTarjeta({ nombre: 'Otra' });
+    const id = repo.guardarCompra({ tarjeta_id: sin, fecha: '2026-12-20', descripcion: 'D', monto: 100, num_cuotas: 1 });
+    expect(repo.comprasTarjeta(sin).find((c) => c.id === id).proxima).toBe(202612);
+  });
+
   it('tarjeta: últimos 4 dígitos, cupo y color se guardan, se validan y vienen con fecha de pago y cuenta', () => {
     const cuenta = repo.guardarCuenta({ nombre: 'Banco Sindy', saldo_inicial: 0 });
     const t = repo.crearTarjeta({ nombre: 'Visa', cuenta_id: cuenta, fecha_pago: '2026-01-20', ultimos4: '4821', cupo: 5000000, color: 'morado' });
@@ -420,7 +441,7 @@ describe('repo', () => {
       const cuentaA = repo.guardarCuenta({ nombre: 'Banco A' }), cuentaB = repo.guardarCuenta({ nombre: 'Banco B' });
       const p1 = crear({ nombre: 'Carro', cuenta_id: cuentaA });
       const p2 = repo.crearAutoprestamo({ nombre: 'Viaje', origenes: [{ caja_id: b, monto: 200_000 }], tasa_mensual: 0.01, plazo: 2, fecha_inicio: '2026-10-01', primera: '2026-11-20', cuenta_id: cuentaB });
-      const proy = repo.proyeccionPagosPrestamos();
+      const proy = repo.proyeccionPagosPrestamos('2026-11-05');
       const nov = proy.find((m) => m.clave === '2026-11');
       expect(nov).toMatchObject({ n: 2, estado: expect.stringMatching(/pendiente|vencido/) });
       expect(nov.cuotas.map((c) => c.nombre)).toEqual(['Carro', 'Viaje']);
@@ -435,7 +456,7 @@ describe('repo', () => {
       const r = repo.pagarCuotasPrestamos({ fecha: '2026-11-05', pagos: [{ prestamo_id: p1, ids: [c1.id], cuenta_id: cuentaA }, { prestamo_id: p2, ids: [v1.id], cuenta_id: cuentaB }] });
       expect(r.total).toBe(c1.valor + v1.valor);
       expect(repo.movimientosMes(2026, 11).map((m) => [m.concepto, m.cuenta]).sort()).toEqual([['Autopréstamo Carro', 'Banco A'], ['Autopréstamo Viaje', 'Banco B']]);
-      expect(repo.proyeccionPagosPrestamos().find((m) => m.clave === '2026-11')).toMatchObject({ estado: 'pagado', porPagar: 0 });
+      expect(repo.proyeccionPagosPrestamos('2026-11-05').find((m) => m.clave === '2026-11')).toMatchObject({ estado: 'pagado', porPagar: 0 });
       // deshacer uno solo reabre solo ese préstamo
       repo.eliminarMovimiento(r.movimientos[1]);
       expect(repo.autoprestamos().map((p) => [p.nombre, p.pagadas]).sort()).toEqual([['Carro', 1], ['Viaje', 0]]);
@@ -491,7 +512,7 @@ describe('repo', () => {
     repo.borrarTodo();
 
     const tablas = ['personas', 'cuentas', 'conceptos', 'ingresos', 'movimientos', 'presupuesto', 'saldos_mes', 'tarjetas', 'compras_tarjeta', 'cuotas_tarjeta',
-      'cajas_ahorro', 'cajas_movs', 'cajas_tasas', 'autoprestamos', 'autoprestamos_origen', 'cuotas', 'cuentas_saldos', 'config', 'compras_cubre'];
+      'cajas_ahorro', 'cajas_movs', 'cajas_tasas', 'autoprestamos', 'autoprestamos_origen', 'cuotas', 'cuentas_saldos', 'config', 'compras_cubre', 'hojas'];
     for (const n of tablas) expect(get(`SELECT COUNT(*) AS n FROM ${n}`).n, n).toBe(0);
     expect(repo.grupos()).toEqual(['Deudas', 'Hogar']);
     expect(get('PRAGMA user_version').user_version).toBe(MIGRATIONS.length);
@@ -522,6 +543,36 @@ describe('repo', () => {
     expect(() => repo.guardarConcepto({ tipo: 'gasto_fijo', nombre: 'Seguro', fecha_pago: '2026-01-10', cada_meses: 13 })).toThrow(/entre 1 y 12/);
     const id = repo.guardarConcepto({ tipo: 'gasto_fijo', nombre: 'Predial', fecha_pago: '2026-03-20', periodicidad: 'anual', cada_meses: 3 });
     expect(repo.conceptos().find((c) => c.id === id).cada_meses).toBe(1);
+  });
+
+  it('hojas: crea, guarda celdas con formato, renombra y elimina', () => {
+    const id = repo.guardarHoja({ nombre: 'Mercado', datos: { filas: 20, cols: 5, celdas: { A1: { v: '=1+1', b: true, bg: '#fde68a' } } } });
+    expect(repo.hojas()).toEqual([{ id, nombre: 'Mercado' }]);
+    expect(repo.hoja(id).datos).toEqual({ filas: 20, cols: 5, celdas: { A1: { v: '=1+1', b: true, bg: '#fde68a' } } });
+    repo.guardarHoja({ id, nombre: 'Mercado 2' });               // renombrar no toca las celdas
+    expect(repo.hoja(id)).toMatchObject({ nombre: 'Mercado 2', datos: { celdas: { A1: { b: true } } } });
+    expect(() => repo.guardarHoja({ nombre: '  ' })).toThrow(/nombre/);
+    repo.eliminarHoja(id);
+    expect(repo.hojas()).toEqual([]);
+  });
+
+  it('cruzarCompras cruza varias compras con un concepto, conserva los otros y es todo o nada', () => {
+    const t = repo.crearTarjeta({ nombre: 'Visa' });
+    const internet = repo.guardarConcepto({ tipo: 'gasto_fijo', nombre: 'Internet', presupuestado: true, monto_estimado: 100 });
+    const luz = repo.guardarConcepto({ tipo: 'gasto_fijo', nombre: 'Luz', presupuestado: true, monto_estimado: 50 });
+    const a = repo.guardarCompra({ tarjeta_id: t, fecha: '2026-10-03', descripcion: 'A', monto: 600, num_cuotas: 3, cubre: [{ concepto_id: luz, monto: 100 }] });
+    const b = repo.guardarCompra({ tarjeta_id: t, fecha: '2026-10-04', descripcion: 'B', monto: 300, num_cuotas: 3 });
+    expect(repo.cruzarCompras({ concepto_id: internet, items: [{ compra_id: a, monto: 200 }, { compra_id: b, monto: 300 }] })).toBe(2);
+    const cubre = (id) => repo.comprasTarjeta(t).find((c) => c.id === id).cubre.map((x) => [x.concepto_id, x.monto]).sort();
+    expect(cubre(a)).toEqual([[internet, 200], [luz, 100]].sort());
+    expect(cubre(b)).toEqual([[internet, 300]]);
+    // volver a cruzar reemplaza el monto de ese concepto
+    repo.cruzarCompras({ concepto_id: internet, items: [{ compra_id: a, monto: 250 }] });
+    expect(cubre(a)).toContainEqual([internet, 250]);
+    // una compra inválida cancela todo
+    expect(() => repo.cruzarCompras({ concepto_id: internet, items: [{ compra_id: b, monto: 10 }, { compra_id: a, monto: 9999 }] })).toThrow(/superan/);
+    expect(cubre(b)).toEqual([[internet, 300]]);
+    expect(() => repo.cruzarCompras({ concepto_id: internet, items: [] })).toThrow(/al menos una/);
   });
 
   describe('autopréstamo que paga un concepto por pagar', () => {

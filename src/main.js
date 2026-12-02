@@ -10,14 +10,16 @@ import { editarMovimiento } from './views/mes.js';
 import { buscarConcepto } from './views/conceptos.js';
 import { abrirPaleta } from './paleta.js';
 import { abrirCalculadora } from './calculadora.js';
+import { activarCopiado } from './copiar.js';
 import { TEMAS, temaActual, aplicarTema, siguienteTema } from './tema.js';
 
 aplicarTema(temaActual());
+activarCopiado();
 
 const app = document.getElementById('app');
 let vistaActual = 'inicio';
 // Menú lateral: grupos de vistas, en el orden en que se muestran.
-const GRUPOS = [['', ['inicio', 'mes', 'presupuesto', 'resumen']], ['Dinero', ['cuentas', 'tarjetas', 'cajas', 'prestamos']], ['Ajustes', ['conceptos']]];
+const GRUPOS = [['', ['inicio', 'mes', 'presupuesto', 'resumen']], ['Dinero', ['cuentas', 'tarjetas', 'cajas', 'prestamos']], ['Herramientas', ['hoja']], ['Ajustes', ['conceptos']]];
 let colapsada = false;
 try { colapsada = localStorage.getItem('finanzas.menu') === 'colapsado'; } catch { /* sin almacenamiento: se queda desplegado */ }
 const ir = (k) => { vistaActual = k; render(); };
@@ -142,7 +144,7 @@ let ultimoReadonly = true;
 storage.subscribe((st) => {
   if (!conectado) return;
   const foco = document.activeElement;
-  const escribiendo = foco && ['INPUT', 'SELECT', 'TEXTAREA'].includes(foco.tagName);
+  const escribiendo = foco && (['INPUT', 'SELECT', 'TEXTAREA'].includes(foco.tagName) || foco.closest?.('[data-norerender]'));
   if (st.readonly !== ultimoReadonly || st.tick || !escribiendo) { ultimoReadonly = st.readonly; render(); }
   else {
     const e = document.querySelector('.estado');

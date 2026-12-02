@@ -249,4 +249,17 @@ export const MIGRATIONS = [
   `
   ALTER TABLE movimientos ADD COLUMN autoprestamo_id INTEGER REFERENCES autoprestamos(id);
   `,
+  // v18: mini hoja de cálculo (cada hoja guarda sus celdas, con formato, como JSON)
+  `
+  CREATE TABLE hojas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nombre TEXT NOT NULL,
+    datos TEXT NOT NULL DEFAULT '{}',
+    actualizado TEXT
+  );
+  `,
+  // v19: fecha de corte de la tarjeta de crédito (se guarda una fecha; vale el día de cada mes)
+  `
+  ALTER TABLE tarjetas ADD COLUMN fecha_corte TEXT;
+  `,
 ];

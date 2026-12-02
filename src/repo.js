@@ -1,6 +1,6 @@
 // Consultas y comandos de dominio sobre la base de datos.
 import { all, get, run, transaction } from './db.js';
-import { inicioMes, inicioMesSig, claveMes, hoyISO, activoEnMes, mesAnterior, saldoInicial, montoPrevisto, proyectarMeses, calendarioCuotas, estimarRendimiento, repartir, vencimientoEnMes, proyectarPagosPrestamos } from './calc.js';
+import { inicioMes, inicioMesSig, claveMes, hoyISO, primeraCuotaPorCorte, activoEnMes, mesAnterior, saldoInicial, montoPrevisto, proyectarMeses, calendarioCuotas, estimarRendimiento, repartir, vencimientoEnMes, proyectarPagosPrestamos } from './calc.js';
 
 // --- Personas ------------------------------------------------------------------
 export const personas = (soloActivas = true) =>
@@ -383,31 +383,32 @@ export function saldosCuentas(anio, mes) {
 /** Crea la tarjeta y su concepto de gasto «Tarjeta X» (grupo Deudas), que recibe los pagos. */
 export const COLORES_TARJETA = ['verde', 'morado', 'azul', 'coral', 'rosa', 'gris', 'ambar'];   // también los de las cajas de ahorro
 /** Valida y normaliza los datos opcionales que se dibujan en la tarjeta: últimos 4 dígitos, cupo y color. */
-function datosTarjeta({ ultimos4, cupo, color }) {
+function datosTarjeta({ ultimos4, cupo, color, fecha_corte }) {
   const d = String(ultimos4 ?? '').trim();
   if (d && !/^\d{4}$/.test(d)) throw new Error('Los últimos dígitos deben ser exactamente 4 números.');
   const c = cupo === '' || cupo === null || cupo === undefined ? null : Number(cupo);
   if (c !== null && !(Number.isFinite(c) && c >= 0)) throw new Error('El cupo debe ser un número de 0 o más.');
   if (color && !COLORES_TARJETA.includes(color)) throw new Error('Color de tarjeta no válido.');
-  return [d || null, c || null, color || null];
+  if (fecha_corte && !/^\d{4}-\d{2}-\d{2}$/.test(fecha_corte)) throw new Error('La fecha de corte no es válida.');
+  return [d || null, c || null, color || null, fecha_corte || null];
 }
 
-export function crearTarjeta({ nombre, cuenta_id, fecha_pago, ultimos4, cupo, color }) {
+export function crearTarjeta({ nombre, cuenta_id, fecha_pago, ultimos4, cupo, color, fecha_corte }) {
   const n = nombre.trim();
-  const extra = datosTarjeta({ ultimos4, cupo, color });
+  const extra = datosTarjeta({ ultimos4, cupo, color, fecha_corte });
   return transaction(() => {
     const concepto = guardarConcepto({ tipo: 'gasto_fijo', nombre: `Tarjeta ${n}`, grupo: 'Deudas', presupuestado: true, fecha_pago: fecha_pago || null, periodicidad: 'mensual' });
-    return run('INSERT INTO tarjetas (nombre, concepto_id, cuenta_id, ultimos4, cupo, color) VALUES (?,?,?,?,?,?)', [n, concepto, cuenta_id || null, ...extra]);
+    return run('INSERT INTO tarjetas (nombre, concepto_id, cuenta_id, ultimos4, cupo, color, fecha_corte) VALUES (?,?,?,?,?,?,?)', [n, concepto, cuenta_id || null, ...extra]);
   });
 }
 /** Cambia nombre, cuenta de pago sugerida y fecha de pago; el concepto «Tarjeta X» se renombra con ella. */
-export function actualizarTarjeta({ id, nombre, cuenta_id, fecha_pago, ultimos4, cupo, color }) {
+export function actualizarTarjeta({ id, nombre, cuenta_id, fecha_pago, ultimos4, cupo, color, fecha_corte }) {
   const t = get('SELECT * FROM tarjetas WHERE id=?', [id]);
   if (!t) throw new Error('Tarjeta no encontrada.');
   const n = nombre.trim();
-  const extra = datosTarjeta({ ultimos4, cupo, color });
+  const extra = datosTarjeta({ ultimos4, cupo, color, fecha_corte });
   transaction(() => {
-    run('UPDATE tarjetas SET nombre=?, cuenta_id=?, ultimos4=?, cupo=?, color=? WHERE id=?', [n, cuenta_id || null, ...extra, id]);
+    run('UPDATE tarjetas SET nombre=?, cuenta_id=?, ultimos4=?, cupo=?, color=?, fecha_corte=? WHERE id=?', [n, cuenta_id || null, ...extra, id]);
     const fecha = fecha_pago || null;
     run('UPDATE conceptos SET nombre=?, fecha_pago=?, dia_pago=? WHERE id=?',
       [`Tarjeta ${n}`, fecha, fecha ? Number(fecha.slice(8, 10)) : null, t.concepto_id]);
@@ -476,13 +477,35 @@ const guardarCubre = (compraId, lista) => {
   for (const x of lista) run('INSERT INTO compras_cubre (compra_id, concepto_id, monto) VALUES (?,?,?)', [compraId, x.concepto_id, x.monto]);
 };
 
+/**
+ * Cruza VARIAS compras con UN concepto de una sola vez: items = [{compra_id, monto}] (monto de cada compra que le
+ * corresponde al concepto). Si una compra ya lo cubría, su monto se reemplaza; los demás conceptos que cubra no se
+ * tocan. Todo o nada: si una compra no es válida (suma pasa de su valor, concepto no cubrible) no se guarda ninguna.
+ */
+export function cruzarCompras({ concepto_id, items }) {
+  if (!items?.length) throw new Error('Elige al menos una compra.');
+  return transaction(() => {
+    for (const { compra_id, monto } of items) {
+      const compra = get('SELECT id, monto FROM compras_tarjeta WHERE id=?', [compra_id]);
+      if (!compra) throw new Error('Compra no encontrada.');
+      const actuales = all('SELECT concepto_id, monto FROM compras_cubre WHERE compra_id=?', [compra_id]);
+      const resto = actuales.filter((x) => x.concepto_id !== Number(concepto_id));
+      const lista = validarCubre([...resto, { concepto_id, monto }], compra.monto, actuales.map((x) => x.concepto_id));
+      guardarCubre(compra_id, lista);
+    }
+    return items.length;
+  });
+}
+
 /** Registra una compra y genera sus cuotas; `primera` (AAAA-MM-DD) fija el mes de la primera cuota. */
 export function guardarCompra({ tarjeta_id, fecha, descripcion, monto, num_cuotas, tasa_mensual = 0, primera, cubre = [] }) {
   if (!(monto > 0)) throw new Error('El monto debe ser mayor que cero.');
   const n = Math.round(num_cuotas);
   if (!(n >= 1 && n <= 120)) throw new Error('Las cuotas deben ser entre 1 y 120.');
   if (!(tasa_mensual >= 0 && tasa_mensual < 1)) throw new Error('El interés mensual no es válido.');
-  const [a, m] = (primera || fecha).split('-').map(Number);
+  // sin `primera`: según el corte de la tarjeta (si lo tiene) o, si no, el mes de la compra
+  const t = get('SELECT t.fecha_corte, c.fecha_pago FROM tarjetas t LEFT JOIN conceptos c ON c.id = t.concepto_id WHERE t.id=?', [tarjeta_id]);
+  const [a, m] = (primera || primeraCuotaPorCorte(fecha, t?.fecha_corte, t?.fecha_pago) || fecha).split('-').map(Number);
   const lista = validarCubre(cubre, monto);
   return transaction(() => {
     const id = run('INSERT INTO compras_tarjeta (tarjeta_id, fecha, descripcion, monto, num_cuotas, tasa_mensual) VALUES (?,?,?,?,?,?)',
@@ -832,7 +855,7 @@ export const cuotasDePrestamosActivos = () => all(
      FROM cuotas q JOIN autoprestamos a ON a.id = q.prestamo_id
     WHERE a.estado = 'activo' ORDER BY q.vencimiento, a.id, q.numero`).map((q) => ({ ...q, pagada: !!q.pagada }));
 
-export const proyeccionPagosPrestamos = () => proyectarPagosPrestamos(cuotasDePrestamosActivos());
+export const proyeccionPagosPrestamos = (hoy = hoyISO()) => proyectarPagosPrestamos(cuotasDePrestamosActivos(), hoy);
 
 /**
  * Paga cuotas de varios préstamos de una vez: un movimiento por préstamo (cada uno con su concepto y su cuenta).
@@ -914,6 +937,30 @@ export function prestamosPorCaja() {
   return [...porCaja.values()].sort((x, y) => x.caja.localeCompare(y.caja));
 }
 
+// --- Hojas de cálculo ------------------------------------------------------------------------
+export const hojas = () => all('SELECT id, nombre FROM hojas ORDER BY id');
+/** Hoja con sus datos ya convertidos: { id, nombre, datos: { filas, cols, celdas } }. */
+export function hoja(id) {
+  const h = get('SELECT * FROM hojas WHERE id=?', [id]);
+  if (!h) return null;
+  let datos = {};
+  try { datos = JSON.parse(h.datos) ?? {}; } catch { datos = {}; }
+  return { id: h.id, nombre: h.nombre, datos: { filas: 40, cols: 10, celdas: {}, ...datos } };
+}
+export function guardarHoja({ id, nombre, datos }) {
+  const n = String(nombre ?? '').trim();
+  if (!n) throw new Error('La hoja necesita un nombre.');
+  const json = datos === undefined ? null : JSON.stringify(datos);
+  const ahora = new Date().toISOString();
+  if (id) {
+    if (json === null) run('UPDATE hojas SET nombre=?, actualizado=? WHERE id=?', [n, ahora, id]);
+    else run('UPDATE hojas SET nombre=?, datos=?, actualizado=? WHERE id=?', [n, json, ahora, id]);
+    return id;
+  }
+  return run('INSERT INTO hojas (nombre, datos, actualizado) VALUES (?,?,?)', [n, json ?? '{}', ahora]);
+}
+export const eliminarHoja = (id) => { run('DELETE FROM hojas WHERE id=?', [id]); };
+
 // --- Reinicio ------------------------------------------------------------------------------
 /**
  * Borra TODOS los datos (movimientos, ingresos, conceptos, personas, cuentas, tarjetas, cajas, préstamos,
@@ -924,7 +971,7 @@ export function borrarTodo() {
   // De las tablas que apuntan a otras hacia las referenciadas, para respetar las claves foráneas.
   const tablas = ['cajas_movs', 'cuotas_tarjeta', 'compras_cubre', 'compras_tarjeta', 'tarjetas', 'cuotas', 'autoprestamos_origen', 'autoprestamos',
     'cajas_tasas', 'cajas_ahorro', 'cuentas_saldos', 'movimientos', 'ingresos', 'presupuesto', 'saldos_mes', 'cuentas',
-    'conceptos', 'personas', 'grupos', 'config'];
+    'conceptos', 'personas', 'grupos', 'config', 'hojas'];
   transaction(() => {
     run('UPDATE movimientos SET autoprestamo_id = NULL'); // movimientos ↔ autoprestamos se referencian entre sí
     for (const t of tablas) run(`DELETE FROM ${t}`);

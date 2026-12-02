@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  haceTiempo, iconoGrupo,
+  primeraCuotaPorCorte, haceTiempo, iconoGrupo,
   iconoCaja,
   esExpresion, evaluarExpresion, formatoDinero,
   normalizar, coincide,
@@ -454,5 +454,22 @@ describe('último registro: tiempo y íconos', () => {
     expect(iconoGrupo('Cosas varias')).toBe('🧾');
     expect(iconoGrupo(null)).toBe('🧾');
     expect(iconoGrupo('Hogar', 'Ahorro')).toBe('🐷');
+  });
+});
+
+describe('primeraCuotaPorCorte', () => {
+  it('hasta el corte entra en este extracto; después, en el siguiente', () => {
+    expect(primeraCuotaPorCorte('2026-12-10', '2026-01-15', '2026-01-30')).toBe('2026-12-01');
+    expect(primeraCuotaPorCorte('2026-12-15', '2026-01-15', '2026-01-30')).toBe('2026-12-01');
+    expect(primeraCuotaPorCorte('2026-12-16', '2026-01-15', '2026-01-30')).toBe('2027-01-01');
+  });
+  it('si el pago es antes o el mismo día del corte, se paga el mes siguiente', () => {
+    expect(primeraCuotaPorCorte('2026-12-10', '2026-01-25', '2026-01-10')).toBe('2027-01-01');
+    expect(primeraCuotaPorCorte('2026-12-30', '2026-01-25', '2026-01-10')).toBe('2027-02-01');
+  });
+  it('corte 31 en mes corto y sin corte', () => {
+    expect(primeraCuotaPorCorte('2026-02-28', '2026-01-31', '2026-01-31')).toBe('2026-03-01');
+    expect(primeraCuotaPorCorte('2026-02-28', null)).toBeNull();
+    expect(primeraCuotaPorCorte('2026-12-10', '2026-01-15')).toBe('2026-12-01');
   });
 });

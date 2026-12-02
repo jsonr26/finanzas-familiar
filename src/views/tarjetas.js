@@ -1,5 +1,5 @@
 import * as repo from '../repo.js';
-import { cop, parseMonto, hoyISO, MESES, claveMes, calendarioCuotas, mensualAEa, vencimientoEnMes } from '../calc.js';
+import { cop, parseMonto, hoyISO, MESES, claveMes, calendarioCuotas, primeraCuotaPorCorte, mensualAEa, vencimientoEnMes } from '../calc.js';
 import { esc, el, formulario, confirmar, alerta, intentar } from '../ui.js';
 import { periodo } from '../periodo.js';
 import { PALETA, NOMBRE_COLOR } from '../colores.js';
@@ -11,11 +11,12 @@ let abierta = null;           // id de la tarjeta cuyo detalle se está viendo (
 
 const colorDe = (t) => PALETA[t.color] ?? PALETA[repo.COLORES_TARJETA[t.id % repo.COLORES_TARJETA.length]];
 const camposDibujo = (t = {}) => [
+  { name: 'fecha_corte', label: 'Fecha de corte (el día de cada mes; opcional)', type: 'date', value: t.fecha_corte },
   { name: 'ultimos4', label: 'Últimos 4 dígitos (opcional; nunca el número completo)', type: 'text', value: t.ultimos4, placeholder: '4821' },
   { name: 'cupo', label: 'Cupo (opcional, para ver cuánto va usado)', type: 'money', value: t.cupo || '' },
   { name: 'color', label: 'Color de la tarjeta', type: 'select', options: Object.entries(NOMBRE_COLOR), vacio: 'Automático', value: t.color },
 ];
-const leerDibujo = (v) => ({ ultimos4: v.ultimos4, cupo: v.cupo.trim() ? parseMonto(v.cupo) : null, color: v.color });
+const leerDibujo = (v) => ({ fecha_corte: v.fecha_corte, ultimos4: v.ultimos4, cupo: v.cupo.trim() ? parseMonto(v.cupo) : null, color: v.color });
 
 const cuentasOpc = () => repo.cuentas().map((c) => [c.id, c.nombre]);
 /** Conceptos que una compra puede cubrir (más los que ya cubre, aunque ya no estén disponibles), con su monto estimado como sugerencia. */
@@ -67,10 +68,15 @@ async function nuevaCompra(tarjetaId, rerender) {
       { name: 'monto', label: 'Valor financiado', type: 'money', required: true },
       { name: 'num_cuotas', label: 'Número de cuotas', type: 'number', value: 1, min: 1, max: 120, required: true },
       { name: 'tasa', label: 'Interés mensual (%) — 0 si no tiene', type: 'decimal', value: '0' },
-      { name: 'primera', label: 'Vence la 1ª cuota (mes del primer cobro)', type: 'date', value: hoyISO(), required: true },
+      { name: 'primera', label: 'Vence la 1ª cuota (opcional: vacío = según el corte de la tarjeta)', type: 'date' },
       { name: 'cubre', label: 'Conceptos que cubre (opcional)', type: 'lista-monto', items: conceptosItems() },
     ],
-    vistaPrevia: (x) => resumenCubre(x.cubre, parseMonto(x.monto || '0')),
+    vistaPrevia: (x) => {
+      const tj = lista.find((q) => String(q.id) === String(x.tarjeta_id));
+      const auto = !x.primera && tj?.fecha_corte ? primeraCuotaPorCorte(x.fecha, tj.fecha_corte, tj.fecha_pago) : null;
+      return (auto ? `<p style="margin:6px 0 0">Por el corte (día ${Number(tj.fecha_corte.slice(8, 10))}), la 1ª cuota vence en <b>${MESES[Number(auto.slice(5, 7)) - 1]} ${auto.slice(0, 4)}</b>.</p>` : '')
+        + resumenCubre(x.cubre, parseMonto(x.monto || '0'));
+    },
     extra: `<p class="muted">Si la compra ya va avanzada, registra el saldo pendiente y las cuotas que faltan.</p>${AYUDA_CUBRE}`,
   });
   if (!v) return;
@@ -145,6 +151,47 @@ async function editarTarjeta(t, rerender) {
   });
   if (!v) return;
   await intentar(() => { repo.actualizarTarjeta({ id: t.id, nombre: v.nombre, cuenta_id: v.cuenta_id ? Number(v.cuenta_id) : null, fecha_pago: v.fecha_pago, ...leerDibujo(v) }); rerender(); });
+}
+
+/**
+ * Cruce desde la selección de cuotas: las compras de las cuotas marcadas se cruzan con UN concepto a la vez
+ * (cada compra con el monto que le corresponde; por defecto, lo que aún no tiene asignado). Se puede repetir con otro concepto.
+ */
+async function cruzar(t, pendientes, rerender) {
+  const ids = new Set([...seleccion].filter((id) => pendientes.some((q) => q.id === id)));
+  const compraIds = [...new Set(pendientes.filter((q) => ids.has(q.id)).map((q) => q.compra_id))];
+  const compras = repo.comprasTarjeta(t.id).filter((c) => compraIds.includes(c.id));
+  if (!compras.length) return alerta('Marca primero las cuotas de las compras que quieres cruzar.');
+  const libre = (c) => Math.max(0, c.monto - c.cubre.reduce((s, x) => s + x.monto, 0));
+  const lista = conceptosItems();
+  if (!lista.length) return alerta('No hay conceptos de gasto disponibles para cruzar.');
+  const v = await formulario({
+    titulo: `Cruzar ${compras.length} compra${compras.length === 1 ? '' : 's'} con un concepto`,
+    textoOk: 'Guardar cruce',
+    campos: [
+      { name: 'concepto_id', label: 'Concepto que cubren', type: 'buscar', options: lista.map((c) => [c.id, c.label]), required: true },
+      { name: 'compras', label: 'Compras y monto de cada una que le corresponde', type: 'lista-monto',
+        items: compras.map((c) => ({ id: c.id, label: `${c.descripcion} · ${cop(c.monto)}${c.cubre.length ? ` (ya cubre: ${c.cubre.map((x) => x.nombre).join(', ')})` : ''}`, sugerido: libre(c) || '' })),
+        value: compras.filter((c) => libre(c) > 0).map((c) => ({ id: c.id, monto: libre(c) })) },
+    ],
+    vistaPrevia: (x) => {
+      const total = (x.compras ?? []).reduce((s, i) => { const m = parseMonto(i.monto); return s + (Number.isFinite(m) ? m : 0); }, 0);
+      const est = lista.find((c) => String(c.id) === String(x.concepto_id))?.sugerido;
+      return `<p style="margin:6px 0 0">Total cruzado: <b>${cop(total)}</b>${est ? ` · el concepto tiene un monto estimado de <b>${cop(est)}</b>` : ''}</p>`;
+    },
+    extra: '<p class="muted">En los meses en que venzan sus cuotas, la parte proporcional de cada compra se da por cubierta con la tarjeta. Para cruzar otro concepto, vuelve a usar este botón. Si una compra ya cubría este concepto, su monto se reemplaza.</p>',
+  });
+  if (!v) return;
+  await intentar(() => {
+    if (!v.compras.length) throw new Error('Marca al menos una compra y su monto.');
+    const items = v.compras.map((i) => {
+      const monto = parseMonto(i.monto);
+      if (!Number.isFinite(monto)) throw new Error('Indica el monto de cada compra marcada.');
+      return { compra_id: i.id, monto };
+    });
+    repo.cruzarCompras({ concepto_id: Number(v.concepto_id), items });
+    rerender();
+  });
 }
 
 async function pagar(t, pendientes, rerender) {
@@ -236,7 +283,7 @@ export default {
         <div class="tj-top"><span class="tj-chip"></span><b>${esc(t.nombre)}</b></div>${num}
         <div class="tj-deuda"><small>Deuda pendiente</small><span>${cop(t.pendiente)}</span></div>
         <div class="tj-pie"><div><small>Por pagar en ${MESES[mes - 1].toLowerCase()}</small><b>${cop(delMes)}</b></div>
-          ${dia ? `<div><small>Día de pago</small><b>${dia}</b></div>` : ''}${t.cuenta ? `<div><small>Se paga con</small><b>${esc(t.cuenta)}</b></div>` : ''}</div>
+          ${t.fecha_corte ? `<div><small>Día de corte</small><b>${Number(t.fecha_corte.slice(8, 10))}</b></div>` : ''}${dia ? `<div><small>Día de pago</small><b>${dia}</b></div>` : ''}${t.cuenta ? `<div><small>Se paga con</small><b>${esc(t.cuenta)}</b></div>` : ''}</div>
         ${pct !== null ? `<div class="tj-cupo" title="Cupo usado: ${pct} %"><i style="width:${pct}%"></i></div>` : ''}</div>`;
     };
     const todas = tarjetas.flatMap((t) => t.pendientes);
@@ -266,6 +313,7 @@ export default {
           <table><thead><tr><th></th><th>Cobro</th><th>Compra</th><th>Cuota</th><th class="num">Capital</th><th class="num">Interés</th><th class="num">Valor</th></tr></thead>
           <tbody>${t.pendientes.map(cuotaFila).join('')}</tbody></table>
           <div class="barra-pago"><span>Seleccionado: <b data-suma="${t.id}">$ 0</b> <small class="muted" data-n="${t.id}"></small></span><span class="sp"></span>
+            <button class="secondary" data-edit data-cruzar="${t.id}" disabled title="Cruza las compras de las cuotas marcadas con un concepto por pagar">Cruzar con concepto</button>
             <button class="primary" data-edit data-pagar="${t.id}" disabled>Registrar pago</button></div>`
           : '<p class="muted">Sin cuotas pendientes. 🎉</p>'}
         ${compras.length ? `<details><summary>Compras (${compras.length})</summary><table><tbody>${compras.map((c) => `<tr>
@@ -296,6 +344,7 @@ export default {
       node.querySelector(`[data-suma="${t.id}"]`).textContent = cop(sel.reduce((s, q) => s + q.valor, 0));
       node.querySelector(`[data-n="${t.id}"]`).textContent = sel.length ? `(${sel.length} cuota${sel.length === 1 ? '' : 's'})` : '';
       node.querySelector(`[data-pagar="${t.id}"]`).disabled = !sel.length;
+      node.querySelector(`[data-cruzar="${t.id}"]`).disabled = !sel.length;
     };
     for (const t of detalle ? [detalle] : []) {
       node.querySelector(`[data-compra="${t.id}"]`).onclick = () => nuevaCompra(t.id, rerender);
@@ -313,6 +362,7 @@ export default {
         sec.querySelector(`[data-hasta="${t.id}"]`).onclick = () => marcar((q) => seleccion.has(q.id) || claveMes(q.anio, q.mes) <= clave);
         sec.querySelector(`[data-ninguna="${t.id}"]`).onclick = () => marcar(() => false);
         sec.querySelector(`[data-pagar="${t.id}"]`).onclick = () => pagar(t, t.pendientes, rerender);
+        sec.querySelector(`[data-cruzar="${t.id}"]`).onclick = () => cruzar(t, t.pendientes, rerender);
         actualizarSuma(t);
       }
       node.querySelectorAll(`[data-t="${t.id}"] button[data-quitar]`).forEach((b) => (b.onclick = async () => {

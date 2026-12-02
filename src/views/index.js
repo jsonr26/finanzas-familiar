@@ -7,6 +7,7 @@ import tarjetas from './tarjetas.js';
 import cuentas from './cuentas.js';
 import cajas from './cajas.js';
 import prestamos from './prestamos.js';
+import hoja from './hoja.js';
 
 const pendiente = (titulo, fase, icono) => ({
   titulo, icono,
@@ -25,4 +26,5 @@ export const VIEWS = {
   cajas,
   prestamos,
   conceptos,
+  hoja,
 };
