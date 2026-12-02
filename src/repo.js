@@ -877,7 +877,8 @@ export const proyeccionPagosPrestamos = (hoy = hoyISO()) => proyectarPagosPresta
 
 /**
  * Paga cuotas de varios préstamos de una vez: un movimiento por préstamo (cada uno con su concepto y su cuenta).
- * Todo o nada: si algo falla, no queda ningún pago a medias. pagos: [{prestamo_id, ids, cuenta_id}].
+ * Todo o nada: si algo falla, no queda ningún pago a medias. pagos: [{prestamo_id, ids, cuenta_id, abono}]. `abono` (capital,
+ * opcional) se aplica DESPUÉS de las cuotas, como abono a capital con su interés (`abonarPrestamo`, otro movimiento).
  */
 export function pagarCuotasPrestamos({ pagos, fecha }) {
   if (!pagos.length) throw new Error('No hay cuotas para pagar.');
@@ -890,6 +891,11 @@ export function pagarCuotasPrestamos({ pagos, fecha }) {
         nota: `${nombre}: ${p.ids.length} cuota${p.ids.length === 1 ? '' : 's'}` });
       total += r.total;
       movimientos.push(r.movimiento);
+      if (p.abono > 0) {
+        const ab = abonarPrestamo({ prestamo_id: p.prestamo_id, monto: p.abono, fecha, cuenta_id: p.cuenta_id || null });
+        total += p.abono + ab.interes;
+        movimientos.push(ab.movimiento);
+      }
     }
     return { total, movimientos };
   });

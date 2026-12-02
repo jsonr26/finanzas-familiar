@@ -482,6 +482,22 @@ describe('repo', () => {
         expect(repo.abonosPrestamo(id)).toMatchObject([{ capital: 400_000, deshacer: true }]);
       });
 
+      it('«Pagar ahora» con un valor mayor: paga la cuota y el sobrante se abona a capital, todo o nada', () => {
+        const cta = repo.guardarCuenta({ nombre: 'Banco', saldo_inicial: 5_000_000 });
+        const id = crear({ tasa_mensual: 0.02, plazo: 4 });
+        const [q1] = pendientes(id);
+        expect(() => repo.pagarCuotasPrestamos({ fecha: '2026-11-10', pagos: [{ prestamo_id: id, ids: [q1.id], abono: 9_999_999, cuenta_id: cta }] })).toThrow(/supera lo que falta/);
+        expect(repo.movimientosMes(2026, 11)).toHaveLength(0);                 // la cuota tampoco quedó pagada
+        expect(pendientes(id)).toHaveLength(4);
+        const r = repo.pagarCuotasPrestamos({ fecha: '2026-11-10', pagos: [{ prestamo_id: id, ids: [q1.id], abono: 200_000, cuenta_id: cta }] });
+        expect(r.total).toBe(q1.valor + 200_000 + 4_000);
+        expect(r.movimientos).toHaveLength(2);
+        expect(repo.movimientosMes(2026, 11).map((m) => m.monto).sort((x, y) => x - y)).toEqual([204_000, q1.valor].sort((x, y) => x - y));
+        expect(repo.abonosPrestamo(id)).toMatchObject([{ capital: 200_000, interes: 4_000 }]);
+        expect(pendientes(id).reduce((t, q) => t + q.capital, 0)).toBe(1_000_000 - q1.capital - 200_000);   // pagó 1 cuota y abonó capital
+        expect(repo.saldosCuentas(2026, 11).total).toBe(5_000_000 - q1.valor - 204_000);
+      });
+
       it('con tasa, el abono cobra un mes de interés sobre lo abonado: sale capital + interés y el interés va a ganancias', () => {
         const cta = repo.guardarCuenta({ nombre: 'Banco', saldo_inicial: 5_000_000 });
         const id = crear({ tasa_mensual: 0.02, plazo: 12 });

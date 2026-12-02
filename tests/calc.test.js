@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  primeraCuotaPorCorte, recalcularTrasAbono, sugerirAbonos, interesDeAbono, haceTiempo, iconoGrupo,
+  primeraCuotaPorCorte, recalcularTrasAbono, planearPagoPrestamo, interesDeAbono, haceTiempo, iconoGrupo,
   iconoCaja,
   esExpresion, evaluarExpresion, formatoDinero,
   normalizar, coincide,
@@ -485,18 +485,28 @@ describe('abonos a autopréstamos', () => {
     expect(recalcularTrasAbono({ pendientes: pend(4), abono: 1000 })).toEqual({ restante: 0, cuotas: [] });
     expect(recalcularTrasAbono({ pendientes: pend(4), abono: 10 }).cuotas).toHaveLength(4);
   });
-  const ps = [{ id: 1, capital: 1000, tasa: 0.01 }, { id: 2, capital: 400, tasa: 0.03 }, { id: 3, capital: 600, tasa: 0.02 }];
-  it('sugerirAbonos: mayor interés primero, menor capital primero y proporcional', () => {
-    expect(sugerirAbonos(500, ps, 'interes')).toEqual({ asignado: { 1: 0, 2: 400, 3: 100 }, sobrante: 0 });
-    expect(sugerirAbonos(500, ps, 'pequeno')).toEqual({ asignado: { 1: 0, 2: 400, 3: 100 }, sobrante: 0 });
-    expect(sugerirAbonos(1000, ps, 'proporcional').asignado).toEqual({ 1: 500, 2: 200, 3: 300 });
-    expect(sugerirAbonos(900, ps, 'pequeno').asignado).toEqual({ 1: 0 + 0, 2: 400, 3: 500 });
+});
+
+describe('planearPagoPrestamo (valor escrito en «Pagar ahora»)', () => {
+  const cuotas = [{ id: 1, valor: 100, capital: 90 }, { id: 2, valor: 100, capital: 92 }];
+  const plan = (monto, extra = {}) => planearPagoPrestamo({ cuotas, capitalPendiente: 1000, monto, tasaMensual: 0, ...extra });
+  it('el valor justo paga las cuotas elegidas; menos, las que alcancen en orden', () => {
+    expect(plan(200)).toMatchObject({ ids: [1, 2], valorCuotas: 200, abono: 0, error: null });
+    expect(plan(100)).toMatchObject({ ids: [1], error: null });
   });
-  it('sugerirAbonos: nunca pasa del capital y devuelve el sobrante', () => {
-    const r = sugerirAbonos(5000, ps, 'proporcional');
-    expect(r.asignado).toEqual({ 1: 1000, 2: 400, 3: 600 });
-    expect(r.sobrante).toBe(3000);
-    expect(sugerirAbonos(0, ps).asignado).toEqual({ 1: 0, 2: 0, 3: 0 });
+  it('un valor que no cubre una cuota completa es un error', () => {
+    expect(plan(50).error).toMatch(/primera cuota/);
+    expect(plan(150).error).toMatch(/Alcanza para 1 cuota/);
+  });
+  it('el sobrante, con todas las cuotas cubiertas, se abona a capital (con tasa, capital + un mes de interés)', () => {
+    expect(plan(500)).toMatchObject({ ids: [1, 2], abono: 300, interes: 0, sobra: 0 });
+    const c = plan(1000, { tasaMensual: 0.02 });             // 800 sobran → capital 784 + interés 16
+    expect([c.abono, c.interes, c.sobra]).toEqual([784, 16, 0]);
+    expect(c.valorCuotas + c.abono + c.interes + c.sobra).toBe(1000);
+  });
+  it('no deja pasar de lo que falta por devolver', () => {
+    expect(plan(5000).error).toMatch(/Pasa de lo que falta/);
+    expect(plan(200 + 818, { capitalPendiente: 1000 }).error).toBeNull();   // 1000 − 182 = 818 de capital
   });
 });
 

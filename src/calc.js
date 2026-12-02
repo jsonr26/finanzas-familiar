@@ -257,27 +257,34 @@ export function recalcularTrasAbono({ pendientes, abono, tasaMensual = 0 }) {
 }
 
 /**
- * Sugiere cómo repartir un abono entre préstamos: prestamos = [{id, capital, tasa}]. Criterios: 'interes' (primero el de mayor
- * tasa, el que más intereses ahorra), 'pequeno' (primero el de menor capital) y 'proporcional' (según el capital pendiente).
- * Nunca asigna más que el capital de cada uno. Devuelve { asignado: {id: monto}, sobrante } (sobrante > 0 si el abono excede todo).
+ * Qué hace un valor escrito en «Pagar ahora» para UN préstamo: paga las cuotas completas en orden mientras alcance y, si
+ * todas las elegidas quedan cubiertas, lo que sobra se aplica como abono a capital (capital + un mes de interés sobre él,
+ * `interesDeAbono`). cuotas: las elegidas, en orden [{id, valor, capital}]; capitalPendiente: lo que falta devolver del préstamo.
+ * Devuelve { ids, valorCuotas, abono, interes, sobra, error }: `error` (texto) si el valor no se puede aplicar tal cual
+ * (no alcanza para la siguiente cuota, o pasa de lo que falta por devolver); `sobra` = pesos sin aplicar.
  */
-export function sugerirAbonos(monto, prestamos, criterio = 'interes') {
-  const asignado = Object.fromEntries(prestamos.map((p) => [p.id, 0]));
-  let resto = Math.max(0, Math.round(monto));
-  if (criterio === 'proporcional') {
-    const total = prestamos.reduce((t, p) => t + p.capital, 0);
-    if (total > 0) {
-      const base = Math.min(resto, total);
-      repartir(base, prestamos.map((p) => p.capital)).forEach((v, i) => { asignado[prestamos[i].id] = Math.min(v, prestamos[i].capital); });
-      resto -= Object.values(asignado).reduce((t, v) => t + v, 0);
-    }
+export function planearPagoPrestamo({ cuotas, capitalPendiente, monto, tasaMensual = 0 }) {
+  const plan = { ids: [], valorCuotas: 0, abono: 0, interes: 0, sobra: 0, error: null };
+  for (const q of cuotas) {
+    if (plan.valorCuotas + q.valor > monto + 0.5) break;
+    plan.valorCuotas += q.valor;
+    plan.ids.push(q.id);
   }
-  const orden = [...prestamos].sort(criterio === 'pequeno' ? (a, b) => a.capital - b.capital : (a, b) => b.tasa - a.tasa || a.capital - b.capital);
-  for (const p of orden) {     // en 'proporcional' solo recoge lo que dejó el redondeo o el tope
-    const cabe = Math.min(resto, Math.round(p.capital) - asignado[p.id]);
-    if (cabe > 0) { asignado[p.id] += cabe; resto -= cabe; }
+  const resto = Math.round(monto - plan.valorCuotas);
+  if (resto <= 0) return plan;
+  plan.sobra = resto;
+  if (plan.ids.length < cuotas.length) {
+    plan.error = plan.ids.length ? `Alcanza para ${plan.ids.length} cuota${plan.ids.length === 1 ? '' : 's'} y sobran ${resto.toLocaleString('es-CO')}, que no cubren la siguiente.` : 'No alcanza para la primera cuota.';
+    return plan;
   }
-  return { asignado, sobrante: resto };
+  let capital = Math.round(resto / (1 + tasaMensual));
+  while (capital > 0 && capital + interesDeAbono(capital, tasaMensual) > resto) capital--;
+  const falta = capitalPendiente - cuotas.slice(0, plan.ids.length).reduce((t, q) => t + q.capital, 0);
+  if (capital > falta + 0.005) { plan.error = `Pasa de lo que falta por devolver (${Math.round(falta).toLocaleString('es-CO')} de capital más su interés).`; return plan; }
+  plan.abono = capital;
+  plan.interes = interesDeAbono(capital, tasaMensual);
+  plan.sobra = resto - capital - plan.interes;
+  return plan;
 }
 
 // --- Cajas de ahorro ---------------------------------------------------------------------
