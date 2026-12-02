@@ -289,16 +289,18 @@ export default {
     const todas = tarjetas.flatMap((t) => t.pendientes);
     for (const id of [...seleccion]) if (!todas.some((q) => q.id === id)) seleccion.delete(id);
 
-    const cuotaFila = (q) => `<tr class="${claveMes(q.anio, q.mes) < clave ? 'vencida' : ''}">
+    const etiquetaCubre = (cubre) => (cubre?.length ? ` <span class="tag ahorro" title="Esta compra cubre estos conceptos en los meses en que vencen sus cuotas">→ ${esc(cubre.map((x) => x.nombre).join(', '))}</span>` : '');
+    const cuotaFila = (q, cubrePorCompra) => `<tr class="${claveMes(q.anio, q.mes) < clave ? 'vencida' : ''}">
       <td><input type="checkbox" data-q="${q.id}" ${seleccion.has(q.id) ? 'checked' : ''}></td>
       <td>${MESES[q.mes - 1].slice(0, 3)} ${q.anio}</td>
-      <td>${esc(q.descripcion)} <span class="muted">· ${esc(q.fecha_compra)}</span></td>
+      <td>${esc(q.descripcion)} <span class="muted">· ${esc(q.fecha_compra)}</span>${etiquetaCubre(cubrePorCompra.get(q.compra_id))}</td>
       <td><span class="chip">${q.numero}/${q.num_cuotas}</span></td>
       <td class="num">${cop(q.capital)}</td><td class="num">${q.interes ? cop(q.interes) : '—'}</td><td class="num"><b>${cop(q.valor)}</b></td></tr>`;
 
     const tarjetaHTML = (t) => {
       const delMes = delMesDe(t), pct = pctCupo(t);
       const compras = repo.comprasTarjeta(t.id);
+      const cubrePorCompra = new Map(compras.map((c) => [c.id, c.cubre]));
       return `<section class="card tarjeta" data-t="${t.id}">
         <div class="tj-detalle">${dibujo(t, true)}
           <div class="kpis kpis-chicos">
@@ -311,13 +313,13 @@ export default {
         ${t.pendientes.length ? `<div class="fila"><button class="link" data-hasta="${t.id}">Seleccionar lo vencido hasta ${MESES[mes - 1].toLowerCase()}</button>
             <button class="link" data-ninguna="${t.id}">Quitar selección</button></div>
           <table><thead><tr><th></th><th>Cobro</th><th>Compra</th><th>Cuota</th><th class="num">Capital</th><th class="num">Interés</th><th class="num">Valor</th></tr></thead>
-          <tbody>${t.pendientes.map(cuotaFila).join('')}</tbody></table>
+          <tbody>${t.pendientes.map((q) => cuotaFila(q, cubrePorCompra)).join('')}</tbody></table>
           <div class="barra-pago"><span>Seleccionado: <b data-suma="${t.id}">$ 0</b> <small class="muted" data-n="${t.id}"></small></span><span class="sp"></span>
             <button class="secondary" data-edit data-cruzar="${t.id}" disabled title="Cruza las compras de las cuotas marcadas con un concepto por pagar">Cruzar con concepto</button>
             <button class="primary" data-edit data-pagar="${t.id}" disabled>Registrar pago</button></div>`
           : '<p class="muted">Sin cuotas pendientes. 🎉</p>'}
         ${compras.length ? `<details><summary>Compras (${compras.length})</summary><table><tbody>${compras.map((c) => `<tr>
-          <td>${esc(c.fecha)}</td><td>${esc(c.descripcion)}${c.cubre.length ? ` <span class="tag ahorro" title="Sus cuotas cubren estos conceptos en los meses en que vencen">→ ${esc(c.cubre.map((x) => x.nombre).join(', '))}</span>` : ''}</td>
+          <td>${esc(c.fecha)}</td><td>${esc(c.descripcion)}${etiquetaCubre(c.cubre)}</td>
           <td class="num">${cop(c.monto)}${c.tasa_mensual ? ` <span class="muted">· ${(c.tasa_mensual * 100).toFixed(2).replace(/\.?0+$/, '')} % mes</span>` : ''}</td>
           <td>${c.pagadas}/${c.n} cuotas pagadas</td>
           <td class="num" data-edit><button class="link" data-editar-compra="${c.id}">Editar</button>${c.pagadas ? '' : `<button class="link danger" data-quitar="${c.id}">Quitar</button>`}</td></tr>`).join('')}</tbody></table></details>` : ''}
