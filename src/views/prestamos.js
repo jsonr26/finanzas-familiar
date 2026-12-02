@@ -1,5 +1,5 @@
 import * as repo from '../repo.js';
-import { cop, parseMonto, hoyISO, MESES, calendarioCuotas, vencimientoEnMes, eaAMensual, mensualAEa, claveMes, seleccionarCuotasMes } from '../calc.js';
+import { cop, parseMonto, hoyISO, MESES, calendarioCuotas, recalcularTrasAbono, sugerirAbonos, formatoDinero, vencimientoEnMes, eaAMensual, mensualAEa, claveMes, seleccionarCuotasMes } from '../calc.js';
 import { NU_TARJETA } from '../referencias.js';
 import { esc, el, formulario, confirmar, alerta, intentar } from '../ui.js';
 import { periodo } from '../periodo.js';
@@ -93,6 +93,67 @@ async function cambiarTasa(p, pendientes, rerender) {
   });
 }
 
+/**
+ * Abono a capital: se escribe el valor, la app sugiere cómo repartirlo entre los préstamos activos (por mayor interés, menor
+ * saldo o proporcional) y cada monto se puede editar. Acorta el plazo manteniendo la cuota. `soloId` limita a un préstamo.
+ */
+async function abonar(rerender, soloId = null) {
+  const lista = repo.autoprestamos().filter((p) => p.estado === 'activo' && p.capital_pendiente > 0.005 && (soloId === null || p.id === soloId))
+    .map((p) => ({ ...p, pend: repo.cuotasPrestamo(p.id).filter((q) => !q.movimiento_id) }));
+  if (!lista.length) return alerta('No hay autopréstamos activos con capital por devolver.');
+  const datos = lista.map((p) => ({ id: p.id, capital: Math.round(p.capital_pendiente), tasa: p.tasa_mensual }));
+  const cuentaInicial = lista.find((p) => p.cuenta_id)?.cuenta_id;
+  let claveSug = null;
+  const v = await formulario({
+    titulo: soloId === null ? 'Abonar a capital' : `Abonar a ${lista[0].nombre}`,
+    textoOk: 'Registrar abono',
+    campos: [
+      { name: 'monto', label: 'Valor a abonar', type: 'money', required: true },
+      { name: 'criterio', label: 'Cómo repartirlo (sugerencia)', type: 'select', options: [['interes', 'Primero el de mayor interés (ahorra más)'], ['proporcional', 'Proporcional a lo que falta'], ['pequeno', 'Primero el de menor saldo']], value: 'interes' },
+      ...lista.map((p) => ({ name: `ab_${p.id}`, label: `«${p.nombre}» · falta ${cop(p.capital_pendiente)} · ${pctTxt(p.tasa_mensual)} % mes · ${p.pend.length} cuotas`, type: 'money', placeholder: '0' })),
+      { name: 'fecha', label: 'Fecha del abono', type: 'date', value: hoyISO(), required: true },
+      { name: 'cuenta_id', label: 'Sale de la cuenta', type: 'select', options: cuentasOpc(), vacio: '—', value: cuentaInicial },
+    ],
+    vistaPrevia: (x) => {
+      const monto = parseMonto(x.monto || '0');
+      // al cambiar el valor o el criterio se vuelve a sugerir; editar un monto a mano no lo pisa
+      const clave = `${x.monto}|${x.criterio}`;
+      if (clave !== claveSug) {
+        claveSug = clave;
+        const { asignado } = sugerirAbonos(Number.isFinite(monto) ? monto : 0, datos, x.criterio);
+        for (const p of lista) {
+          const txt = asignado[p.id] > 0 ? formatoDinero(asignado[p.id]) : '';
+          const inp = document.querySelector(`dialog.modal input[name="ab_${p.id}"]`);
+          if (inp) inp.value = txt;
+          x[`ab_${p.id}`] = txt;
+        }
+      }
+      const partes = lista.map((p) => { const m = parseMonto(x[`ab_${p.id}`] || '0'); return { p, m: Number.isFinite(m) ? m : 0 }; });
+      const total = partes.reduce((t, e) => t + e.m, 0);
+      if (!total && !(monto > 0)) return '<p class="muted">Escribe el valor y se sugiere el reparto; puedes cambiar cada monto.</p>';
+      const dif = (Number.isFinite(monto) ? monto : 0) - total;
+      const estado = dif === 0 ? '<b class="pos">cuadra ✓</b>' : dif > 0 ? `sin asignar: <b>${cop(dif)}</b>` : `<b class="neg">pasa por ${cop(-dif)} del valor</b>`;
+      const efectos = partes.filter((e) => e.m > 0).map(({ p, m }) => {
+        if (m > p.capital_pendiente + 0.005) return `<dt>«${esc(p.nombre)}»</dt><dd class="neg">pasa del capital (${cop(p.capital_pendiente)})</dd>`;
+        const r = recalcularTrasAbono({ pendientes: p.pend, abono: m, tasaMensual: p.tasa_mensual });
+        return `<dt>«${esc(p.nombre)}» · abono ${cop(m)}</dt><dd>${r.cuotas.length ? `falta ${cop(r.restante)} · ${p.pend.length} → <b>${r.cuotas.length}</b> cuotas` : '<b class="pos">queda pagado ✓</b>'}</dd>`;
+      }).join('');
+      return `<p style="margin:6px 0">Repartido: <b>${cop(total)}</b> de ${cop(Number.isFinite(monto) ? monto : 0)} · ${estado}</p>${efectos ? `<dl>${efectos}</dl>` : ''}`;
+    },
+    extra: '<p class="muted">El abono es plata extra: reduce el capital y <b>acorta el plazo</b> (la cuota se mantiene), devuelve el capital a las cajas que prestaron y se registra como un movimiento por préstamo en «Autopréstamo …». Puedes deshacer el último abono de cada préstamo.</p>',
+  });
+  if (!v) return;
+  await intentar(() => {
+    const abonos = lista.map((p) => ({ prestamo_id: p.id, monto: parseMonto(v[`ab_${p.id}`] || '0'), cuenta_id: v.cuenta_id ? Number(v.cuenta_id) : null }));
+    if (abonos.some((x) => !Number.isFinite(x.monto) || x.monto < 0)) throw new Error('Revisa los montos del reparto.');
+    const total = abonos.reduce((t, x) => t + x.monto, 0), monto = parseMonto(v.monto);
+    if (Number.isFinite(monto) && Math.abs(total - monto) > 0.5) throw new Error(`Lo repartido (${cop(total)}) no coincide con el valor a abonar (${cop(monto)}). Ajusta los montos.`);
+    repo.abonarPrestamos({ abonos, fecha: v.fecha });
+    periodo.anio = Number(v.fecha.slice(0, 4)); periodo.mes = Number(v.fecha.slice(5, 7));
+    rerender();
+  });
+}
+
 async function pagar(p, pendientes, rerender) {
   const ids = pendientes.filter((q) => seleccion.has(q.id)).map((q) => q.id);
   const total = pendientes.filter((q) => seleccion.has(q.id)).reduce((s, q) => s + q.valor, 0);
@@ -165,7 +226,7 @@ export default {
   titulo: 'Autopréstamos',
   icono: '🏦',
   render(main, { rerender }) {
-    const prestamos = repo.autoprestamos().map((p) => ({ ...p, cuotas: repo.cuotasPrestamo(p.id), financia: repo.pagosFinanciados(p.id) }));
+    const prestamos = repo.autoprestamos().map((p) => ({ ...p, cuotas: repo.cuotasPrestamo(p.id), financia: repo.pagosFinanciados(p.id), abonos: repo.abonosPrestamo(p.id) }));
     const porCaja = repo.prestamosPorCaja();
     for (const id of [...seleccion]) if (!prestamos.some((p) => p.cuotas.some((q) => q.id === id && !q.movimiento_id))) seleccion.delete(id);
     const activos = prestamos.filter((p) => p.estado === 'activo');
@@ -215,7 +276,7 @@ export default {
           <div class="kpi ahorro"><small>Termina de devolverse</small><b>${p.proxima ? esc(fechaCorta(p.ultima)) : '—'}</b> <span class="muted">${m === null ? '' : m <= 0 ? 'este mes' : `en ${m} mes${m === 1 ? '' : 'es'}`}</span></div>
         </div>
         <div class="tj-botones">${vencidas ? `<span class="tag vencido">${vencidas} vencida${vencidas === 1 ? '' : 's'}</span>` : ''}
-          ${pend.length ? '<button class="secondary" data-edit data-tasa>Cambiar tasa</button>' : ''}
+          ${pend.length ? '<button class="secondary" data-edit data-abonar>💰 Abonar a capital</button><button class="secondary" data-edit data-tasa>Cambiar tasa</button>' : ''}
           ${p.pagadas && p.capital_pendiente > 0.005 ? '' : '<button class="link danger" data-edit data-eliminar>Eliminar</button>'}</div></div>
         <p class="muted">Desembolso ${esc(fechaCorta(p.fecha_inicio))} · ${cop(p.monto)} (${p.origenes.map((o) => `${esc(o.caja)} ${cop(o.monto)}`).join(' · ')}) · ${pctTxt(p.tasa_mensual)} % mensual (${pctTxt(mensualAEa(p.tasa_mensual))} % EA) · ${p.plazo} cuotas</p>
         ${p.financia.length ? `<p>💸 <b>Financió estos pagos</b> (sin cuenta): ${p.financia.map((x) => `${esc(x.concepto)} ${cop(x.monto)} <span class="muted">(${esc(fechaCorta(x.fecha))})</span>`).join(' · ')}</p>` : ''}
@@ -229,6 +290,9 @@ export default {
           <div class="barra-pago"><span>Seleccionado: <b data-suma>$ 0</b> <small class="muted" data-n></small></span><span class="sp"></span>
             <button class="primary" data-edit data-pagar disabled>Registrar pago</button></div>`
           : '<p class="muted">Sin cuotas pendientes. 🎉</p>'}
+        ${p.abonos.length ? `<details open><summary>Abonos a capital (${p.abonos.length} · ${cop(p.abonos.reduce((t, x) => t + x.capital, 0))})</summary><table><tbody>${p.abonos.map((x) => `<tr><td>${esc(x.fecha)}</td>
+          <td class="num"><b>${cop(x.capital)}</b></td><td class="num" data-edit>${x.deshacer ? `<button class="link danger" data-deshacer="${x.movimiento_id}">Deshacer</button>` : ''}</td></tr>`).join('')}</tbody></table>
+          <p class="muted">Solo se puede deshacer el último abono de cada préstamo (y mientras no se haya pagado después alguna de sus cuotas).</p></details>` : ''}
         ${p.pagadas ? `<details><summary>Cuotas pagadas (${p.pagadas})</summary><table><tbody>${p.cuotas.filter((q) => q.movimiento_id).map((q) => `<tr><td>${esc(q.fecha_pago_real)}</td>
           <td><span class="chip">${q.numero}/${p.plazo}</span></td><td class="num">${cop(q.valor)}</td></tr>`).join('')}</tbody></table>
           <p class="muted">Para deshacer un pago, quita su movimiento en la vista Mes: la cuota vuelve a quedar pendiente y las cajas pierden ese aporte.</p></details>` : ''}
@@ -241,6 +305,7 @@ export default {
       : `<div>
       ${debeAhora > 0 ? `<div class="banner-pago"><span>⏰ Tienes <b>${cop(debeAhora)}</b> de autopréstamos por pagar hasta ${MESES[mHoy - 1]}${vencido > 0 ? ` (incluye <b>${cop(vencido)}</b> ya vencidos)` : ''}.</span>
         <button class="primary" data-edit id="pagar-ahora">Pagar ahora</button></div>` : ''}
+      ${activos.length ? '<div class="fila"><button class="secondary" data-edit id="abonar">💰 Abonar a capital</button></div>' : ''}
       <div class="kpis">
         <div class="kpi"><small>Prestado (activos)</small><b>${cop(sum('monto'))}</b></div>
         <div class="kpi gasto"><small>Falta por devolver</small><b>${cop(sum('capital_pendiente'))}</b></div>
@@ -270,6 +335,7 @@ export default {
     </div>`);
 
     node.querySelector('#nuevo')?.addEventListener('click', () => nuevo(rerender));
+    node.querySelector('#abonar')?.addEventListener('click', () => abonar(rerender));
     node.querySelector('#volver')?.addEventListener('click', () => { detalleId = null; rerender(); });
     node.querySelectorAll('[data-abrir]').forEach((t) => {
       const abrir = () => { detalleId = Number(t.dataset.abrir); rerender(); };
@@ -286,7 +352,11 @@ export default {
       sec.querySelector('[data-eliminar]')?.addEventListener('click', async () => {
         if (await confirmar(`¿Eliminar «${p.nombre}»? Se devuelve el desembolso a las cajas y se borra su calendario${p.pagadas ? `, junto con ${p.pagadas} pago${p.pagadas === 1 ? '' : 's'} de cuotas (se quitan sus movimientos y los aportes que hicieron a las cajas)` : ''}. No se puede deshacer.`, 'Eliminar')) intentar(() => { repo.eliminarAutoprestamo(p.id); rerender(); });
       });
+      sec.querySelectorAll('[data-deshacer]').forEach((b) => (b.onclick = async () => {
+        if (await confirmar('¿Deshacer este abono? Las cuotas vuelven a su estado anterior, el movimiento se borra y las cajas pierden ese aporte.', 'Deshacer')) intentar(() => { repo.eliminarMovimiento(Number(b.dataset.deshacer)); rerender(); });
+      }));
       if (pend.length) {
+        sec.querySelector('[data-abonar]').onclick = () => abonar(rerender, p.id);
         sec.querySelector('[data-tasa]').onclick = () => cambiarTasa(p, pend, rerender);
         const actualizar = () => {
           const sel = pend.filter((q) => seleccion.has(q.id));

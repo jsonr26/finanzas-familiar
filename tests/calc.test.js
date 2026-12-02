@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  primeraCuotaPorCorte, haceTiempo, iconoGrupo,
+  primeraCuotaPorCorte, recalcularTrasAbono, sugerirAbonos, haceTiempo, iconoGrupo,
   iconoCaja,
   esExpresion, evaluarExpresion, formatoDinero,
   normalizar, coincide,
@@ -473,5 +473,29 @@ describe('primeraCuotaPorCorte', () => {
     expect(primeraCuotaPorCorte('2026-02-28', '2026-01-31', '2026-01-31')).toBe('2026-03-01');
     expect(primeraCuotaPorCorte('2026-02-28', null)).toBeNull();
     expect(primeraCuotaPorCorte('2026-12-10', '2026-01-15')).toBe('2026-12-01');
+  });
+});
+
+describe('abonos a autopréstamos', () => {
+  const pend = (n, valor = 250, capital = 250) => Array.from({ length: n }, (_, i) => ({ capital, valor, vencimiento: `2026-${String(11 + i > 12 ? 11 + i - 12 : 11 + i).padStart(2, '0')}-05` }));
+  it('recalcularTrasAbono acorta el plazo manteniendo la cuota', () => {
+    const r = recalcularTrasAbono({ pendientes: pend(4), abono: 400, tasaMensual: 0 });
+    expect(r.restante).toBe(600);
+    expect(r.cuotas.map((q) => q.valor)).toEqual([200, 200, 200]);
+    expect(recalcularTrasAbono({ pendientes: pend(4), abono: 1000 })).toEqual({ restante: 0, cuotas: [] });
+    expect(recalcularTrasAbono({ pendientes: pend(4), abono: 10 }).cuotas).toHaveLength(4);
+  });
+  const ps = [{ id: 1, capital: 1000, tasa: 0.01 }, { id: 2, capital: 400, tasa: 0.03 }, { id: 3, capital: 600, tasa: 0.02 }];
+  it('sugerirAbonos: mayor interés primero, menor capital primero y proporcional', () => {
+    expect(sugerirAbonos(500, ps, 'interes')).toEqual({ asignado: { 1: 0, 2: 400, 3: 100 }, sobrante: 0 });
+    expect(sugerirAbonos(500, ps, 'pequeno')).toEqual({ asignado: { 1: 0, 2: 400, 3: 100 }, sobrante: 0 });
+    expect(sugerirAbonos(1000, ps, 'proporcional').asignado).toEqual({ 1: 500, 2: 200, 3: 300 });
+    expect(sugerirAbonos(900, ps, 'pequeno').asignado).toEqual({ 1: 0 + 0, 2: 400, 3: 500 });
+  });
+  it('sugerirAbonos: nunca pasa del capital y devuelve el sobrante', () => {
+    const r = sugerirAbonos(5000, ps, 'proporcional');
+    expect(r.asignado).toEqual({ 1: 1000, 2: 400, 3: 600 });
+    expect(r.sobrante).toBe(3000);
+    expect(sugerirAbonos(0, ps).asignado).toEqual({ 1: 0, 2: 0, 3: 0 });
   });
 });

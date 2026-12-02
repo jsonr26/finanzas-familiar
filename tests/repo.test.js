@@ -462,6 +462,94 @@ describe('repo', () => {
       expect(repo.autoprestamos().map((p) => [p.nombre, p.pagadas]).sort()).toEqual([['Carro', 1], ['Viaje', 0]]);
     });
 
+    describe('abonos a capital', () => {
+      const cajaSaldo = (id) => repo.cajas().find((c) => c.id === id).saldo;
+      const pendientes = (id) => repo.cuotasPrestamo(id).filter((q) => !q.movimiento_id);
+
+      it('abonar acorta el plazo, devuelve el capital a las cajas y registra un movimiento', () => {
+        const cta = repo.guardarCuenta({ nombre: 'Banco', saldo_inicial: 5_000_000 });
+        const id = crear({ tasa_mensual: 0, plazo: 4 });                       // 4 cuotas de 250.000
+        const antes = { a: cajaSaldo(a), b: cajaSaldo(b) };
+        const r = repo.abonarPrestamos({ fecha: '2026-11-10', abonos: [{ prestamo_id: id, monto: 400_000, cuenta_id: cta }] });
+        expect(r.total).toBe(400_000);
+        expect(r.resultados[0]).toMatchObject({ cuotasAntes: 4, cuotasDespues: 3 });
+        expect(pendientes(id).map((q) => q.valor)).toEqual([200_000, 200_000, 200_000]);   // 600.000 restantes
+        expect(repo.autoprestamos()[0]).toMatchObject({ capital_pendiente: 600_000, estado: 'activo' });
+        expect([cajaSaldo(a) - antes.a, cajaSaldo(b) - antes.b]).toEqual([240_000, 160_000]);   // en proporción 60/40
+        const mov = repo.movimientosMes(2026, 11).find((m) => m.concepto === 'Autopréstamo Carro');
+        expect(mov).toMatchObject({ monto: 400_000, cuenta: 'Banco' });
+        expect(repo.saldosCuentas(2026, 11).total).toBe(5_000_000 - 400_000);          // sí sale de la cuenta
+        expect(repo.abonosPrestamo(id)).toMatchObject([{ capital: 400_000, deshacer: true }]);
+      });
+
+      it('con interés mantiene la cuota (o la baja un poco) y reduce el número de cuotas', () => {
+        const id = crear({ tasa_mensual: 0.02, plazo: 12 });
+        const cuota = pendientes(id)[0].valor;
+        repo.abonarPrestamos({ fecha: '2026-11-10', abonos: [{ prestamo_id: id, monto: 500_000 }] });
+        const q = pendientes(id);
+        expect(q.length).toBeLessThan(12);
+        expect(q[0].valor).toBeLessThanOrEqual(cuota);
+        expect(q.reduce((t, x) => t + x.capital, 0)).toBe(500_000);
+        expect(q.map((x) => x.vencimiento)).toEqual(repo.cuotasPrestamo(id).filter((x) => !x.movimiento_id).map((x) => x.vencimiento));
+      });
+
+      it('saldar el capital deja el préstamo pagado y da de baja su concepto', () => {
+        const id = crear({ tasa_mensual: 0 });
+        repo.abonarPrestamos({ fecha: '2026-11-10', abonos: [{ prestamo_id: id, monto: 1_000_000 }] });
+        expect(repo.autoprestamos()[0]).toMatchObject({ estado: 'pagado', capital_pendiente: 0 });
+        expect(pendientes(id)).toEqual([]);
+        expect(repo.conceptos().find((c) => c.nombre === 'Autopréstamo Carro')).toMatchObject({ activo: 0 });
+      });
+
+      it('valida: monto, tope del capital y todo o nada entre varios préstamos', () => {
+        const id = crear({ tasa_mensual: 0 });
+        const otro = repo.crearAutoprestamo({ nombre: 'Viaje', origenes: [{ caja_id: a, monto: 200_000 }], tasa_mensual: 0, plazo: 2, fecha_inicio: '2026-10-01', primera: '2026-11-20' });
+        expect(() => repo.abonarPrestamos({ fecha: '2026-11-10', abonos: [{ prestamo_id: id, monto: 0 }] })).toThrow(/al menos un préstamo/);
+        expect(() => repo.abonarPrestamos({ fecha: '2026-11-10', abonos: [{ prestamo_id: id, monto: 300_000 }, { prestamo_id: otro, monto: 999_999 }] })).toThrow(/supera lo que falta/);
+        expect(repo.abonosPrestamo(id)).toEqual([]);                           // nada quedó a medias
+        expect(pendientes(id)).toHaveLength(4);
+        expect(repo.movimientosMes(2026, 11)).toHaveLength(0);
+      });
+
+      it('deshacer: solo el último de cada préstamo y mientras no se pague una cuota posterior', () => {
+        const id = crear({ tasa_mensual: 0.01 });
+        const original = pendientes(id).map(({ id: i, capital, interes, valor }) => ({ id: i, capital, interes, valor }));
+        const saldos = { a: cajaSaldo(a), b: cajaSaldo(b) };
+        repo.abonarPrestamos({ fecha: '2026-11-10', abonos: [{ prestamo_id: id, monto: 200_000 }] });
+        repo.abonarPrestamos({ fecha: '2026-11-11', abonos: [{ prestamo_id: id, monto: 100_000 }] });
+        const [ultimo, primero] = repo.abonosPrestamo(id);
+        expect(() => repo.eliminarMovimiento(primero.movimiento_id)).toThrow(/último abono/);
+        expect(repo.abonosPrestamo(id)).toHaveLength(2);                       // la transacción se revirtió
+        // pagar una cuota después impide deshacer
+        repo.pagarCuotasPrestamo({ prestamo_id: id, ids: [pendientes(id)[0].id], fecha: '2026-11-15' });
+        expect(() => repo.eliminarMovimiento(ultimo.movimiento_id)).toThrow(/se pagaron cuotas/);
+        repo.eliminarMovimiento(repo.cuotasPrestamo(id).find((q) => q.movimiento_id).movimiento_id);   // se quita ese pago
+        repo.eliminarMovimiento(ultimo.movimiento_id);
+        repo.eliminarMovimiento(primero.movimiento_id);
+        expect(pendientes(id).map(({ id: i, capital, interes, valor }) => ({ id: i, capital, interes, valor }))).toEqual(original);
+        expect([cajaSaldo(a), cajaSaldo(b)]).toEqual([saldos.a, saldos.b]);
+        expect(repo.abonosPrestamo(id)).toEqual([]);
+        expect(repo.movimientosMes(2026, 11)).toHaveLength(0);
+      });
+
+      it('deshacer un abono que saldó el préstamo lo reactiva; eliminar el préstamo borra sus abonos y borrarTodo funciona', () => {
+        const id = crear({ tasa_mensual: 0 });
+        repo.abonarPrestamos({ fecha: '2026-11-10', abonos: [{ prestamo_id: id, monto: 1_000_000 }] });
+        repo.eliminarMovimiento(repo.abonosPrestamo(id)[0].movimiento_id);
+        expect(repo.autoprestamos()[0]).toMatchObject({ estado: 'activo', capital_pendiente: 1_000_000 });
+        expect(repo.conceptos().find((c) => c.nombre === 'Autopréstamo Carro').activo).toBe(1);
+        repo.abonarPrestamos({ fecha: '2026-11-10', abonos: [{ prestamo_id: id, monto: 1_000_000 }] });
+        repo.eliminarAutoprestamo(id);
+        expect(repo.autoprestamos()).toEqual([]);
+        expect(repo.movimientosMes(2026, 11)).toHaveLength(0);
+        expect(cajaSaldo(a)).toBe(3_000_000);
+        crear();
+        repo.abonarPrestamos({ fecha: '2026-11-10', abonos: [{ prestamo_id: repo.autoprestamos()[0].id, monto: 100_000 }] });
+        repo.borrarTodo();
+        expect(get('SELECT COUNT(*) AS n FROM abonos_prestamo').n).toBe(0);
+      });
+    });
+
     it('eliminar un préstamo sin pagos devuelve el desembolso; con pagos no se deja', () => {
       const id = crear();
       const [q1] = repo.cuotasPrestamo(id);
@@ -512,7 +600,7 @@ describe('repo', () => {
     repo.borrarTodo();
 
     const tablas = ['personas', 'cuentas', 'conceptos', 'ingresos', 'movimientos', 'presupuesto', 'saldos_mes', 'tarjetas', 'compras_tarjeta', 'cuotas_tarjeta',
-      'cajas_ahorro', 'cajas_movs', 'cajas_tasas', 'autoprestamos', 'autoprestamos_origen', 'cuotas', 'cuentas_saldos', 'config', 'compras_cubre', 'hojas'];
+      'cajas_ahorro', 'cajas_movs', 'cajas_tasas', 'autoprestamos', 'autoprestamos_origen', 'cuotas', 'cuentas_saldos', 'config', 'compras_cubre', 'hojas', 'abonos_prestamo'];
     for (const n of tablas) expect(get(`SELECT COUNT(*) AS n FROM ${n}`).n, n).toBe(0);
     expect(repo.grupos()).toEqual(['Deudas', 'Hogar']);
     expect(get('PRAGMA user_version').user_version).toBe(MIGRATIONS.length);

@@ -1,6 +1,6 @@
 // Consultas y comandos de dominio sobre la base de datos.
 import { all, get, run, transaction } from './db.js';
-import { inicioMes, inicioMesSig, claveMes, hoyISO, primeraCuotaPorCorte, activoEnMes, mesAnterior, saldoInicial, montoPrevisto, proyectarMeses, calendarioCuotas, estimarRendimiento, repartir, vencimientoEnMes, proyectarPagosPrestamos } from './calc.js';
+import { inicioMes, inicioMesSig, claveMes, hoyISO, primeraCuotaPorCorte, activoEnMes, mesAnterior, saldoInicial, montoPrevisto, proyectarMeses, calendarioCuotas, estimarRendimiento, repartir, recalcularTrasAbono, vencimientoEnMes, proyectarPagosPrestamos } from './calc.js';
 
 // --- Personas ------------------------------------------------------------------
 export const personas = (soloActivas = true) =>
@@ -191,6 +191,8 @@ function sincronizarCajaDelMovimiento(id, x) {
  */
 export function eliminarMovimiento(id) {
   transaction(() => {
+    const abono = get('SELECT * FROM abonos_prestamo WHERE movimiento_id=?', [id]);
+    if (abono) revertirAbono(abono);
     const prestamos = all('SELECT DISTINCT prestamo_id FROM cuotas WHERE movimiento_id=?', [id]);
     run('DELETE FROM cajas_movs WHERE cuota_id IN (SELECT id FROM cuotas WHERE movimiento_id=?) OR movimiento_id=?', [id, id]);
     run('DELETE FROM movimientos WHERE id=?', [id]);
@@ -910,17 +912,95 @@ export function cambiarTasaAutoprestamo(id, tasa_mensual) {
 }
 
 /**
+ * Abona capital a un préstamo (pago extra, fuera del calendario) ACORTANDO EL PLAZO: la cuota se mantiene y se quitan cuotas
+ * del final (`calc.recalcularTrasAbono`). Registra UN movimiento en «Autopréstamo X» (cuenta como ejecutado del mes), devuelve el
+ * capital a las cajas que prestaron (en proporción a lo que puso cada una) y guarda las cuotas previas para poder deshacerlo.
+ * Si el abono salda el capital, el préstamo queda pagado y su concepto se da de baja desde el mes siguiente.
+ */
+function abonarPrestamo({ prestamo_id, monto, fecha, cuenta_id, persona_id, nota }) {
+  const a = get('SELECT * FROM autoprestamos WHERE id=?', [prestamo_id]);
+  if (!a) throw new Error('Préstamo no encontrado.');
+  if (a.estado !== 'activo') throw new Error(`«${a.nombre}» ya está pagado.`);
+  if (!(monto > 0)) throw new Error('El abono debe ser mayor que cero.');
+  const pend = all('SELECT * FROM cuotas WHERE prestamo_id=? AND movimiento_id IS NULL ORDER BY numero', [prestamo_id]);
+  const capital = pend.reduce((t, q) => t + q.capital, 0);
+  if (monto > capital + 0.005) throw new Error(`El abono a «${a.nombre}» (${Math.round(monto).toLocaleString('es-CO')}) supera lo que falta por devolver (${Math.round(capital).toLocaleString('es-CO')}).`);
+  const nuevo = recalcularTrasAbono({ pendientes: pend, abono: monto, tasaMensual: a.tasa_mensual });
+  const movimiento = guardarMovimiento({ fecha, concepto_id: a.concepto_id, cuenta_id, persona_id, monto, nota: nota || `Abono a capital · ${a.nombre}` });
+  const abonoId = run('INSERT INTO abonos_prestamo (prestamo_id, movimiento_id, fecha, capital, antes) VALUES (?,?,?,?,?)', [prestamo_id, movimiento, fecha, monto, JSON.stringify(pend)]);
+  const origenes = all('SELECT * FROM autoprestamos_origen WHERE prestamo_id=? ORDER BY caja_id', [prestamo_id]);
+  repartir(monto, origenes.map((o) => o.monto)).forEach((parte, i) => {
+    if (parte > 0) run(`INSERT INTO cajas_movs (caja_id, fecha, tipo, monto, nota, abono_id) VALUES (?,?,?,?,?,?)`,
+      [origenes[i].caja_id, fecha, 'aporte', parte, `Abono a capital · Autopréstamo ${a.nombre}`, abonoId]);
+  });
+  nuevo.cuotas.forEach((q, i) => run('UPDATE cuotas SET capital=?, interes=?, valor=? WHERE id=?', [q.capital, q.interes, q.valor, pend[i].id]));
+  for (const q of pend.slice(nuevo.cuotas.length)) run('DELETE FROM cuotas WHERE id=?', [q.id]);
+  if (!nuevo.cuotas.length) {
+    run(`UPDATE autoprestamos SET estado='pagado' WHERE id=?`, [prestamo_id]);
+    if (a.concepto_id) darDeBaja(a.concepto_id, inicioMesSig(Number(fecha.slice(0, 4)), Number(fecha.slice(5, 7))));
+  }
+  return { movimiento, cuotasAntes: pend.length, cuotasDespues: nuevo.cuotas.length };
+}
+
+/**
+ * Abona a varios préstamos de una vez (un movimiento por préstamo, cada uno con su cuenta). Todo o nada.
+ * abonos: [{prestamo_id, monto, cuenta_id}]; los de monto 0 se ignoran.
+ */
+export function abonarPrestamos({ abonos, fecha }) {
+  const lista = abonos.filter((x) => x.monto > 0);
+  if (!lista.length) throw new Error('Indica cuánto abonas a al menos un préstamo.');
+  return transaction(() => {
+    const resultados = lista.map((x) => ({ prestamo_id: x.prestamo_id, monto: x.monto, ...abonarPrestamo({ ...x, fecha, cuenta_id: x.cuenta_id || null }) }));
+    return { total: lista.reduce((t, x) => t + x.monto, 0), resultados };
+  });
+}
+
+/** Abonos de un préstamo, del más reciente al más antiguo; `deshacer` marca el único que se puede deshacer (el último). */
+export const abonosPrestamo = (prestamoId) => all(
+  'SELECT id, movimiento_id, fecha, capital FROM abonos_prestamo WHERE prestamo_id=? ORDER BY id DESC', [prestamoId]).map((x, i) => ({ ...x, deshacer: i === 0 }));
+
+/**
+ * Deshace un abono (lo llama `eliminarMovimiento`): solo el último del préstamo y mientras no se haya pagado después alguna de
+ * las cuotas que existían. Restaura las cuotas pendientes previas y quita los aportes que el abono hizo a las cajas.
+ */
+function revertirAbono(abono) {
+  if (get('SELECT 1 AS x FROM abonos_prestamo WHERE prestamo_id=? AND id>?', [abono.prestamo_id, abono.id])) {
+    throw new Error('Solo se puede deshacer el último abono de un préstamo. Deshaz antes los abonos posteriores.');
+  }
+  const antes = JSON.parse(abono.antes);
+  const ids = antes.map((q) => q.id);
+  if (get(`SELECT 1 AS x FROM cuotas WHERE movimiento_id IS NOT NULL AND id IN (${ids.map(() => '?').join(',')})`, ids)) {
+    throw new Error('Después de este abono se pagaron cuotas del préstamo: deshaz primero esos pagos y luego el abono.');
+  }
+  run('DELETE FROM cuotas WHERE prestamo_id=? AND movimiento_id IS NULL', [abono.prestamo_id]);
+  for (const q of antes) {
+    run('INSERT INTO cuotas (id, prestamo_id, numero, vencimiento, capital, interes, valor) VALUES (?,?,?,?,?,?,?)', [q.id, q.prestamo_id, q.numero, q.vencimiento, q.capital, q.interes, q.valor]);
+  }
+  run('DELETE FROM cajas_movs WHERE abono_id=?', [abono.id]);
+  run('DELETE FROM abonos_prestamo WHERE id=?', [abono.id]);
+  run(`UPDATE autoprestamos SET estado='activo' WHERE id=? AND estado='pagado'`, [abono.prestamo_id]);
+  const a = get('SELECT concepto_id FROM autoprestamos WHERE id=?', [abono.prestamo_id]);
+  if (a?.concepto_id) reactivar(a.concepto_id);
+}
+
+/**
  * Elimina un préstamo como si nunca hubiera existido: devuelve el desembolso (quita los retiros), borra sus pagos de cuotas
  * (con los aportes que hicieron a las cajas y a la de ganancias), los pagos de conceptos que financió y su concepto.
  * Con cuotas pagadas solo se permite si ya no falta nada por devolver (capital pendiente = 0).
  */
 export function eliminarAutoprestamo(id) {
   const pagos = all('SELECT DISTINCT movimiento_id FROM cuotas WHERE prestamo_id=? AND movimiento_id IS NOT NULL', [id]).map((x) => x.movimiento_id);
-  if (pagos.length && get('SELECT COALESCE(SUM(capital), 0) AS t FROM cuotas WHERE prestamo_id=? AND movimiento_id IS NULL', [id]).t > 0.005) {
+  const hayAbonos = !!get('SELECT 1 AS x FROM abonos_prestamo WHERE prestamo_id=?', [id]);
+  if ((pagos.length || hayAbonos) && get('SELECT COALESCE(SUM(capital), 0) AS t FROM cuotas WHERE prestamo_id=? AND movimiento_id IS NULL', [id]).t > 0.005) {
     throw new Error('El préstamo ya tiene cuotas pagadas y aún falta por devolver: solo se puede eliminar cuando no falte nada (o quita antes esos pagos desde la vista Mes).');
   }
   const a = get('SELECT concepto_id FROM autoprestamos WHERE id=?', [id]);
+  const abonos = all('SELECT movimiento_id FROM abonos_prestamo WHERE prestamo_id=?', [id]).map((x) => x.movimiento_id).filter(Boolean);
   transaction(() => {
+    // los abonos se borran directo (sin «deshacer»): el préstamo desaparece entero
+    run('DELETE FROM cajas_movs WHERE abono_id IN (SELECT id FROM abonos_prestamo WHERE prestamo_id=?)', [id]);
+    run('DELETE FROM abonos_prestamo WHERE prestamo_id=?', [id]);
+    for (const m of abonos) run('DELETE FROM movimientos WHERE id=?', [m]);
     for (const m of pagos) eliminarMovimiento(m); // quita también los aportes de cada cuota a las cajas
     run('DELETE FROM cajas_movs WHERE autoprestamo_id=?', [id]);
     run('DELETE FROM movimientos WHERE autoprestamo_id=?', [id]); // los pagos que financió: el concepto vuelve a quedar por pagar
@@ -985,7 +1065,7 @@ export const eliminarHoja = (id) => { run('DELETE FROM hojas WHERE id=?', [id]);
  */
 export function borrarTodo() {
   // De las tablas que apuntan a otras hacia las referenciadas, para respetar las claves foráneas.
-  const tablas = ['cajas_movs', 'cuotas_tarjeta', 'compras_cubre', 'compras_tarjeta', 'tarjetas', 'cuotas', 'autoprestamos_origen', 'autoprestamos',
+  const tablas = ['cajas_movs', 'abonos_prestamo', 'cuotas_tarjeta', 'compras_cubre', 'compras_tarjeta', 'tarjetas', 'cuotas', 'autoprestamos_origen', 'autoprestamos',
     'cajas_tasas', 'cajas_ahorro', 'cuentas_saldos', 'movimientos', 'ingresos', 'presupuesto', 'saldos_mes', 'cuentas',
     'conceptos', 'personas', 'grupos', 'config', 'hojas'];
   transaction(() => {

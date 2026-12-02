@@ -235,6 +235,48 @@ export function calendarioCuotas({ monto, cuotas, tasaMensual = 0, anio, mes }) 
   return out;
 }
 
+/**
+ * Cuotas que quedan al abonar capital a un préstamo, ACORTANDO EL PLAZO: la cuota se mantiene (la menor cantidad de cuotas
+ * cuya cuota fija no pase de la actual) y se eliminan cuotas del final. pendientes: [{capital, valor, vencimiento}] en orden.
+ * Devuelve { restante, cuotas: [{numero, capital, interes, valor}] } (sin cuotas si el abono salda el capital).
+ */
+export function recalcularTrasAbono({ pendientes, abono, tasaMensual = 0 }) {
+  const capital = pendientes.reduce((t, q) => t + q.capital, 0);
+  const restante = Math.max(0, capital - abono);
+  if (restante <= 0.005 || !pendientes.length) return { restante: 0, cuotas: [] };
+  const [anio, mes] = pendientes[0].vencimiento.split('-').map(Number);
+  const cuotaActual = pendientes[0].valor;
+  for (let n = 1; n <= pendientes.length; n++) {
+    const cal = calendarioCuotas({ monto: restante, cuotas: n, tasaMensual, anio, mes });
+    if (cal[0].valor <= cuotaActual + 0.5) return { restante, cuotas: cal };
+  }
+  return { restante, cuotas: calendarioCuotas({ monto: restante, cuotas: pendientes.length, tasaMensual, anio, mes }) };
+}
+
+/**
+ * Sugiere cómo repartir un abono entre préstamos: prestamos = [{id, capital, tasa}]. Criterios: 'interes' (primero el de mayor
+ * tasa, el que más intereses ahorra), 'pequeno' (primero el de menor capital) y 'proporcional' (según el capital pendiente).
+ * Nunca asigna más que el capital de cada uno. Devuelve { asignado: {id: monto}, sobrante } (sobrante > 0 si el abono excede todo).
+ */
+export function sugerirAbonos(monto, prestamos, criterio = 'interes') {
+  const asignado = Object.fromEntries(prestamos.map((p) => [p.id, 0]));
+  let resto = Math.max(0, Math.round(monto));
+  if (criterio === 'proporcional') {
+    const total = prestamos.reduce((t, p) => t + p.capital, 0);
+    if (total > 0) {
+      const base = Math.min(resto, total);
+      repartir(base, prestamos.map((p) => p.capital)).forEach((v, i) => { asignado[prestamos[i].id] = Math.min(v, prestamos[i].capital); });
+      resto -= Object.values(asignado).reduce((t, v) => t + v, 0);
+    }
+  }
+  const orden = [...prestamos].sort(criterio === 'pequeno' ? (a, b) => a.capital - b.capital : (a, b) => b.tasa - a.tasa || a.capital - b.capital);
+  for (const p of orden) {     // en 'proporcional' solo recoge lo que dejó el redondeo o el tope
+    const cabe = Math.min(resto, Math.round(p.capital) - asignado[p.id]);
+    if (cabe > 0) { asignado[p.id] += cabe; resto -= cabe; }
+  }
+  return { asignado, sobrante: resto };
+}
+
 // --- Cajas de ahorro ---------------------------------------------------------------------
 /** Tasa efectiva anual vigente en una fecha: la de la fila con `desde` más reciente que no pase de ella (o null). */
 export function tasaVigente(tasas, fecha) {

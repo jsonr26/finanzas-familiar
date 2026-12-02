@@ -262,4 +262,16 @@ export const MIGRATIONS = [
   `
   ALTER TABLE tarjetas ADD COLUMN fecha_corte TEXT;
   `,
+  // v20: abonos extra a capital de un autopréstamo; `antes` guarda las cuotas pendientes previas (JSON) para poder deshacer el último
+  `
+  CREATE TABLE abonos_prestamo (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    prestamo_id INTEGER NOT NULL REFERENCES autoprestamos(id) ON DELETE CASCADE,
+    movimiento_id INTEGER REFERENCES movimientos(id),
+    fecha TEXT NOT NULL,
+    capital REAL NOT NULL CHECK (capital > 0),
+    antes TEXT NOT NULL
+  );
+  ALTER TABLE cajas_movs ADD COLUMN abono_id INTEGER REFERENCES abonos_prestamo(id);
+  `,
 ];
