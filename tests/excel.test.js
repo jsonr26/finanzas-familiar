@@ -30,18 +30,21 @@ describe('excel', () => {
   describe('hojas de compras', () => {
     beforeEach(() => openDatabase(null));
 
-    it('separa por tarjeta, respeta el orden e incluye las cuotas pagadas', () => {
+    it('separa por tarjeta, respeta el orden y solo trae lo que tiene saldo pendiente', () => {
       const visa = repo.crearTarjeta({ nombre: 'Visa' }), master = repo.crearTarjeta({ nombre: 'Master' });
       repo.guardarCompra({ tarjeta_id: visa, fecha: '2026-12-10', descripcion: 'A', monto: 100, num_cuotas: 2 });
       repo.guardarCompra({ tarjeta_id: master, fecha: '2026-10-01', descripcion: 'B', monto: 50, num_cuotas: 1 });
-      const [q] = repo.cuotasPendientes(visa);
+      repo.guardarCompra({ tarjeta_id: visa, fecha: '2026-11-01', descripcion: 'Saldada', monto: 30, num_cuotas: 1 });
+      const [q] = repo.cuotasPendientes(visa).filter((x) => x.descripcion === 'A');
+      const saldada = repo.cuotasPendientes(visa).find((x) => x.descripcion === 'Saldada');
+      repo.pagarCuotas({ ids: [saldada.id], fecha: '2026-12-15', concepto_id: repo.tarjetas().find((t) => t.id === visa).concepto_id });
       repo.pagarCuotas({ ids: [q.id], fecha: '2026-12-15', concepto_id: repo.tarjetas().find((t) => t.id === visa).concepto_id });
 
       const [compras, cuotas] = repo.hojasCompras();
       expect(compras.filas.map((f) => [f[0], f[2], f[6], f[7]])).toEqual([['Master', 'B', 0, 50], ['Visa', 'A', 1, 50]]);
       expect(repo.hojasCompras({ orden: 'fecha' })[0].filas.map((f) => f[2])).toEqual(['A', 'B']);
-      expect(cuotas.filas.filter((f) => f[1] === 'A').map((f) => [f[3], f[4], f[8], f[9]])).toEqual([
-        [1, '2026-12-01', 'Pagada', '2026-12-15'], [2, '2027-01-01', 'Pendiente', null]]);
+      expect(cuotas.filas.filter((f) => f[1] === 'A').map((f) => [f[3], f[4], f[7]])).toEqual([[2, '2027-01-01', 50]]);
+      expect(cuotas.filas.map((f) => f[1])).not.toContain('Saldada');
       expect(repo.hojasCompras({ tarjetaId: master })[1].filas).toHaveLength(1);
     });
   });

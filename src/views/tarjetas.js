@@ -49,7 +49,7 @@ const leerCubre = (lista) => (lista ?? []).map((x) => {
 function descargarExcel(tarjeta = null) {
   return intentar(() => {
     const hojas = repo.hojasCompras({ tarjetaId: tarjeta?.id ?? null, orden: ordenCompras });
-    if (!hojas[0].filas.length) throw new Error('Aún no hay compras para descargar.');
+    if (!hojas[0].filas.length) throw new Error('No hay compras con saldo pendiente para descargar.');
     const nombre = (tarjeta?.nombre ?? 'tarjetas').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
     const url = URL.createObjectURL(new Blob([crearXLSX(hojas)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
     const a = Object.assign(document.createElement('a'), { href: url, download: `compras-${nombre || 'tarjeta'}-${hoyISO()}.xlsx` });
