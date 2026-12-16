@@ -127,6 +127,25 @@ export function ultimoRegistro() {
   return (i.creado_en ?? '') > (m.creado_en ?? '') ? i : m;
 }
 
+/**
+ * El último movimiento o ingreso anotado en cada cuenta (mismo criterio que `ultimoRegistro`), de cualquier mes.
+ * Las cuentas sin registros y lo anotado sin cuenta no salen. En el orden de `cuentas()`.
+ */
+export function ultimosPorCuenta() {
+  const filas = all(`SELECT * FROM (
+      SELECT 'movimiento' AS tipo, m.id, m.cuenta_id, m.fecha, c.nombre AS concepto, m.monto, NULL AS clase,
+             CAST(substr(m.fecha, 1, 4) AS INTEGER) AS anio, CAST(substr(m.fecha, 6, 2) AS INTEGER) AS mes, COALESCE(m.creado_en, '') AS creado
+        FROM movimientos m JOIN conceptos c ON c.id = m.concepto_id WHERE m.cuenta_id IS NOT NULL
+      UNION ALL
+      SELECT 'ingreso', i.id, i.cuenta_id, NULL, c.nombre, i.monto, i.clase, i.anio, i.mes, COALESCE(i.creado_en, '')
+        FROM ingresos i JOIN conceptos c ON c.id = i.concepto_id WHERE i.cuenta_id IS NOT NULL)
+    ORDER BY creado DESC, tipo = 'ingreso', id DESC`);
+  return cuentas().flatMap((cu) => {
+    const f = filas.find((x) => x.cuenta_id === cu.id);
+    return f ? [{ ...f, cuenta: cu.nombre }] : [];
+  });
+}
+
 /** Saldo con el que arranca el mes: el escrito a mano o, si no hay, el que arrastran los meses previos. */
 function mapasHistoricos() {
   const neto = {}, gasto = {}, manual = {};
@@ -454,13 +473,17 @@ export const cuotasPagadas = (tarjetaId, limite = 50) => all(
      JOIN compras_tarjeta ct ON ct.id = q.compra_id JOIN movimientos m ON m.id = q.movimiento_id
     WHERE ct.tarjeta_id = ? ORDER BY m.fecha DESC, q.id DESC LIMIT ?`, [tarjetaId, limite]);
 
-export function comprasTarjeta(tarjetaId) {
+/**
+ * Compras de una tarjeta. `orden`: 'registro' (la última anotada primero, por defecto; editar no la mueve)
+ * o 'fecha' (la de fecha de compra más reciente primero).
+ */
+export function comprasTarjeta(tarjetaId, orden = 'registro') {
   const compras = all(
   `SELECT ct.*, COUNT(q.id) AS n, COALESCE(SUM(q.movimiento_id IS NOT NULL), 0) AS pagadas, SUM(q.valor) AS total,
           COALESCE(SUM(CASE WHEN q.movimiento_id IS NOT NULL THEN q.capital END), 0) AS capital_pagado,
           MIN(CASE WHEN q.movimiento_id IS NULL THEN q.anio * 100 + q.mes END) AS proxima, MAX(q.anio * 100 + q.mes) AS ultima
      FROM compras_tarjeta ct LEFT JOIN cuotas_tarjeta q ON q.compra_id = ct.id
-    WHERE ct.tarjeta_id = ? GROUP BY ct.id ORDER BY ct.fecha DESC, ct.id DESC`, [tarjetaId]);
+    WHERE ct.tarjeta_id = ? GROUP BY ct.id ORDER BY ${orden === 'fecha' ? 'ct.fecha DESC, ' : ''}ct.id DESC`, [tarjetaId]);
   const cubre = all(`SELECT cc.compra_id, cc.concepto_id, cc.monto, co.nombre FROM compras_cubre cc JOIN conceptos co ON co.id = cc.concepto_id
                       WHERE cc.compra_id IN (SELECT id FROM compras_tarjeta WHERE tarjeta_id = ?) ORDER BY co.nombre`, [tarjetaId]);
   return compras.map((c) => ({ ...c, cubre: cubre.filter((x) => x.compra_id === c.id) }));

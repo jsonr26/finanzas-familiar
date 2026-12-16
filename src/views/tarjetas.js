@@ -7,6 +7,9 @@ import { PALETA, NOMBRE_COLOR } from '../colores.js';
 // Cuotas marcadas para pagar; se conserva al re-renderizar (las pagadas dejan de existir como pendientes).
 const seleccion = new Set();
 const verPagadas = new Set(); // tarjetas con el historial de pagos desplegado
+const verCompras = new Set(); // tarjetas con la lista de compras desplegada
+const ORDENES = [['registro', 'Últimas registradas'], ['fecha', 'Fecha de compra']];
+let ordenCompras = 'registro'; // orden de la lista de compras mientras la app esté abierta
 let abierta = null;           // id de la tarjeta cuyo detalle se está viendo (null = lista de tarjetas)
 
 const colorDe = (t) => PALETA[t.color] ?? PALETA[repo.COLORES_TARJETA[t.id % repo.COLORES_TARJETA.length]];
@@ -160,7 +163,7 @@ async function editarTarjeta(t, rerender) {
 async function cruzar(t, pendientes, rerender) {
   const ids = new Set([...seleccion].filter((id) => pendientes.some((q) => q.id === id)));
   const compraIds = [...new Set(pendientes.filter((q) => ids.has(q.id)).map((q) => q.compra_id))];
-  const compras = repo.comprasTarjeta(t.id).filter((c) => compraIds.includes(c.id));
+  const compras = repo.comprasTarjeta(t.id, ordenCompras).filter((c) => compraIds.includes(c.id));
   if (!compras.length) return alerta('Marca primero las cuotas de las compras que quieres cruzar.');
   const libre = (c) => Math.max(0, c.monto - c.cubre.reduce((s, x) => s + x.monto, 0));
   const lista = conceptosItems();
@@ -299,7 +302,7 @@ export default {
 
     const tarjetaHTML = (t) => {
       const delMes = delMesDe(t), pct = pctCupo(t);
-      const compras = repo.comprasTarjeta(t.id);
+      const compras = repo.comprasTarjeta(t.id, ordenCompras);
       const cubrePorCompra = new Map(compras.map((c) => [c.id, c.cubre]));
       return `<section class="card tarjeta" data-t="${t.id}">
         <div class="tj-detalle">${dibujo(t, true)}
@@ -318,7 +321,9 @@ export default {
             <button class="secondary" data-edit data-cruzar="${t.id}" disabled title="Cruza las compras de las cuotas marcadas con un concepto por pagar">Cruzar con concepto</button>
             <button class="primary" data-edit data-pagar="${t.id}" disabled>Registrar pago</button></div>`
           : '<p class="muted">Sin cuotas pendientes. 🎉</p>'}
-        ${compras.length ? `<details><summary>Compras (${compras.length})</summary><table><tbody>${compras.map((c) => `<tr>
+        ${compras.length ? `<details data-compras="${t.id}" ${verCompras.has(t.id) ? 'open' : ''}><summary>Compras (${compras.length})</summary>
+          <div class="fichas"><span class="muted">Ordenar por:</span>${ORDENES.map(([k, txt]) => `<button type="button" class="ficha ${k === ordenCompras ? 'on' : ''}" aria-pressed="${k === ordenCompras}" data-orden="${k}">${txt}</button>`).join('')}</div>
+          <table><thead><tr><th>Fecha de compra</th><th>Compra</th><th class="num">Valor</th><th>Cuotas</th><th></th></tr></thead><tbody>${compras.map((c) => `<tr>
           <td>${esc(c.fecha)}</td><td>${esc(c.descripcion)}${etiquetaCubre(c.cubre)}</td>
           <td class="num">${cop(c.monto)}${c.tasa_mensual ? ` <span class="muted">· ${(c.tasa_mensual * 100).toFixed(2).replace(/\.?0+$/, '')} % mes</span>` : ''}</td>
           <td>${c.pagadas}/${c.n} cuotas pagadas</td>
@@ -370,6 +375,11 @@ export default {
       node.querySelectorAll(`[data-t="${t.id}"] button[data-quitar]`).forEach((b) => (b.onclick = async () => {
         if (await confirmar('¿Quitar esta compra y todas sus cuotas?', 'Quitar')) intentar(() => { repo.eliminarCompra(Number(b.dataset.quitar)); rerender(); });
       }));
+      const lc = node.querySelector(`[data-compras="${t.id}"]`);
+      if (lc) {
+        lc.ontoggle = () => { if (lc.open) verCompras.add(t.id); else verCompras.delete(t.id); };
+        lc.querySelectorAll('[data-orden]').forEach((b) => (b.onclick = () => { ordenCompras = b.dataset.orden; verCompras.add(t.id); rerender(); }));
+      }
       // El historial de pagos se carga solo al desplegarlo.
       const det = node.querySelector(`[data-pag="${t.id}"]`);
       const cargar = () => {

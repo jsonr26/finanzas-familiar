@@ -1,5 +1,5 @@
 import * as repo from '../repo.js';
-import { cop, neto, parseMonto, pad2, hoyISO, claveMes, pendientesDePago, cubiertosConTarjeta, estadoPresupuesto, MESES, haceTiempo, iconoGrupo, sumarDias, mesAnterior } from '../calc.js';
+import { cop, neto, parseMonto, pad2, hoyISO, claveMes, pendientesDePago, cubiertosConTarjeta, estadoPresupuesto, MESES, haceTiempo, iconoGrupo, mesAnterior } from '../calc.js';
 import { esc, el, formulario, confirmar, alerta, intentar, camposHTML, enlazarFormulario } from '../ui.js';
 import { periodo } from '../periodo.js';
 import { pagarMes } from './prestamos.js';
@@ -94,11 +94,6 @@ const barraPresupuesto = (previsto, ejecutado) => {
 };
 
 const corta = (f) => { const [, m, d] = f.split('-').map(Number); return `${d} ${MESES[m - 1].slice(0, 3).toLowerCase()}`; };
-const etiquetaDia = (f) => {
-  const hoy = hoyISO();
-  const dia = f === hoy ? 'Hoy' : f === sumarDias(hoy, -1) ? 'Ayer' : new Date(`${f}T00:00:00`).toLocaleDateString('es-CO', { weekday: 'long' }).replace(/^./, (c) => c.toUpperCase());
-  return `${dia} · ${corta(f)}`;
-};
 const tonoGrupo = (g) => `d${1 + ([...String(g ?? '')].reduce((s, c) => s + c.charCodeAt(0), 0) % 4)}`;
 const plural = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`;
 
@@ -151,6 +146,18 @@ export default {
         ${ultEnMes ? '<button class="link" data-edit id="ult-editar">Editar</button><button class="link" data-edit id="ult-deshacer">Deshacer</button>' : '<button class="link" id="ult-ir">Ir a ese mes</button>'}</div>`;
     })() : '';
 
+    // --- Último registro de cada cuenta bancaria (en cualquier mes) ---
+    const porCuenta = repo.ultimosPorCuenta();
+    const esUltimoDeCuenta = new Map(porCuenta.map((u) => [`${u.tipo}-${u.id}`, u.cuenta]));
+    const insignia = (tipo, id, esUltimo) => {
+      const cuenta = esUltimoDeCuenta.get(`${tipo}-${id}`);
+      return cuenta ? `<span class="badge">último en ${esc(cuenta)}</span>` : esUltimo ? '<span class="badge">último</span>' : '';
+    };
+    const franjaCuentas = porCuenta.length ? `<div class="ult-cuentas"><span class="muted">Último registro por banco</span>${porCuenta.map((u) => {
+      const cuando = u.tipo === 'movimiento' ? `${corta(u.fecha)}${u.anio === anio ? '' : ` ${u.anio}`}` : `ingreso de ${MESES[u.mes - 1].toLowerCase()} ${u.anio}`;
+      return `<div class="uc"><small>${esc(u.cuenta)}</small><b>${esc(u.concepto)} · ${u.clase === 'descuento' ? '− ' : ''}${cop(u.monto)}</b><span>${cuando}</span></div>`;
+    }).join('')}</div>` : '';
+
     // --- Barra de registro rápido ---
     const hoyD = new Date();
     const enMesActual = hoyD.getMonth() + 1 === mes && hoyD.getFullYear() === anio;
@@ -194,21 +201,22 @@ export default {
     const filaMov = (m) => {
       const ultima_ = ult?.tipo === 'movimiento' && ult.id === m.id;
       const sub = [m.grupo, m.persona, m.autoprestamo_id ? 'con autopréstamo' : m.cuenta].filter(Boolean).map(esc).join(' · ');
-      return `<div class="mv ${ultima_ ? 'nuevo' : ''}" data-mov-fila data-dia="${m.fecha}" data-q="${esc((m.concepto + ' ' + (m.nota ?? '') + ' ' + (m.grupo ?? '')).toLowerCase())}"
+      const anotado = m.creado_en ? `Anotado el ${new Date(m.creado_en).toLocaleString('es-CO', { dateStyle: 'medium', timeStyle: 'short' })}` : '';
+      return `<div class="mv ${ultima_ ? 'nuevo' : ''}" data-mov-fila data-q="${esc((m.concepto + ' ' + (m.nota ?? '') + ' ' + (m.grupo ?? '')).toLowerCase())}"
           data-grupo="${esc(m.grupo ?? '')}" data-persona="${esc(m.persona ?? '')}" data-cuenta="${esc(m.cuenta ?? SIN_CUENTA)}" data-monto="${m.monto}">
+        <span class="fe" title="${esc(anotado)}">${corta(m.fecha)}</span>
         <div class="dot ${m.categoria === 'Ahorro' ? 'd3' : tonoGrupo(m.grupo)}">${iconoGrupo(m.grupo, m.categoria)}</div>
-        <div class="tx"><b>${esc(m.concepto)}${ultima_ ? '<span class="badge">último</span>' : ''}${m.nota ? ` <span class="muted">· ${esc(m.nota)}</span>` : ''}</b><span>${sub}</span></div>
+        <div class="tx"><b>${esc(m.concepto)}${insignia('movimiento', m.id, ultima_)}${m.nota ? ` <span class="muted">· ${esc(m.nota)}</span>` : ''}</b><span>${sub}</span></div>
         <span class="acc" data-edit><button class="link" data-mov="editar" data-id="${m.id}">Editar</button><button class="link danger" data-mov="borrar" data-id="${m.id}">Quitar</button></span>
         <span class="mo">${cop(m.monto)}</span></div>`;
     };
     const tabMovimientos = () => {
       if (!movs.length) return '<div class="vacio-mes"><p class="muted">Aún no hay movimientos en este mes. Usa la barra de arriba para registrar el primero.</p></div>';
-      const dias = [...new Set(movs.map((m) => m.fecha))];
       return `<div class="fichas"><input type="search" id="f-q" placeholder="🔍  Buscar concepto o nota…" value="${esc(filtro.q)}">
           ${['', ...gruposMov].map((g) => `<button type="button" class="ficha ${g === filtro.grupo ? 'on' : ''}" data-grupo="${esc(g)}">${g ? esc(g) : 'Todos'}</button>`).join('')}
           <select id="f-persona"><option value="">Quien pagó: todos</option>${personasMov.map((p) => `<option ${p === filtro.persona ? 'selected' : ''}>${esc(p)}</option>`).join('')}</select>
           ${cuentasMov.length ? `<select id="f-cuenta"><option value="">Cuenta: todas</option>${cuentasMov.map((c) => `<option ${c === filtro.cuenta ? 'selected' : ''}>${esc(c)}</option>`).join('')}${haySinCuenta ? `<option value="${SIN_CUENTA}" ${filtro.cuenta === SIN_CUENTA ? 'selected' : ''}>Sin cuenta</option>` : ''}</select>` : ''}</div>
-        <div class="feed" id="movs">${dias.map((f) => `<div class="dia" data-dia="${f}"><b>${etiquetaDia(f)}</b><span class="sp"></span><span class="dia-res"></span></div>${movs.filter((m) => m.fecha === f).map(filaMov).join('')}`).join('')}</div>
+        <div class="feed" id="movs"><div class="mv-cab"><span class="fe">Fecha</span><span class="tx">Movimiento</span><span>Monto</span></div>${movs.map(filaMov).join('')}</div>
         <div class="feed-total"><span id="total-etiqueta">Total</span><b id="total-mov">${cop(gastado + ahorrado)}</b></div>`;
     };
     const filaIng = (i) => {
@@ -216,7 +224,7 @@ export default {
       const sub = [i.persona, i.cuenta].filter(Boolean).map(esc).join(' · ');
       return `<div class="mv ${ultima_ ? 'nuevo' : ''}">
         <div class="dot ${i.clase === 'descuento' ? 'd2' : 'd3'}">${i.clase === 'descuento' ? '➖' : '💵'}</div>
-        <div class="tx"><b>${esc(i.concepto)}${ultima_ ? '<span class="badge">último</span>' : ''} <span class="tag ${i.clase}">${esc(CLASES.find((c) => c[0] === i.clase)[1])}</span>${i.nota ? ` <span class="muted">· ${esc(i.nota)}</span>` : ''}</b><span>${sub}</span></div>
+        <div class="tx"><b>${esc(i.concepto)}${insignia('ingreso', i.id, ultima_)} <span class="tag ${i.clase}">${esc(CLASES.find((c) => c[0] === i.clase)[1])}</span>${i.nota ? ` <span class="muted">· ${esc(i.nota)}</span>` : ''}</b><span>${sub}</span></div>
         <span class="acc" data-edit><button class="link" data-ing="editar" data-id="${i.id}">Editar</button><button class="link danger" data-ing="borrar" data-id="${i.id}">Quitar</button></span>
         <span class="mo ${i.clase === 'descuento' ? 'neg' : ''}">${i.clase === 'descuento' ? '−' : ''}${cop(i.monto)}</span></div>`;
     };
@@ -266,6 +274,7 @@ export default {
           <table><tbody>${grupos.map(([g, t]) => `<tr><td>${esc(g)}</td><td class="num">${cop(t)}</td><td class="num muted">${gastado ? Math.round((t / gastado) * 100) : 0} %</td></tr>`).join('')}</tbody></table></div>` : ''}` : ''}
       ${barraHTML}
       ${franjaUlt}
+      ${franjaCuentas}
       <div class="tabs-mes">${tabs.map(([k, t, c, alerta_]) => `<button type="button" class="tab ${k === pestana ? 'on' : ''}" data-tab="${k}">${t}<span class="${alerta_ ? 'alerta' : ''}">${c}</span></button>`).join('')}</div>
       <div class="tab-contenido">${contenido}</div>
     </div>`);
@@ -345,23 +354,17 @@ export default {
       setTimeout(() => node.querySelector(donde === 'monto' ? '#rapido [name=monto]' : '#rapido [data-bq-in]')?.focus(), 0);
     }
 
-    // Filtro de movimientos: oculta filas y recalcula subtotales y total sin re-renderizar (así no se pierde el foco).
+    // Filtro de movimientos: oculta filas y recalcula el total sin re-renderizar (así no se pierde el foco).
     const aplicarFiltro = () => {
       const filas = [...node.querySelectorAll('[data-mov-fila]')];
       if (!filas.length) return;
       let total = 0, visibles = 0;
-      const porDia = new Map();
       for (const f of filas) {
         const ok = (!filtro.q || f.dataset.q.includes(filtro.q.toLowerCase())) && (!filtro.grupo || f.dataset.grupo === filtro.grupo)
           && (!filtro.persona || f.dataset.persona === filtro.persona) && (!filtro.cuenta || f.dataset.cuenta === filtro.cuenta);
         f.hidden = !ok;
-        if (ok) { total += Number(f.dataset.monto); visibles++; const d = porDia.get(f.dataset.dia) ?? { n: 0, t: 0 }; d.n++; d.t += Number(f.dataset.monto); porDia.set(f.dataset.dia, d); }
+        if (ok) { total += Number(f.dataset.monto); visibles++; }
       }
-      node.querySelectorAll('.dia[data-dia]').forEach((h) => {
-        const d = porDia.get(h.dataset.dia);
-        h.hidden = !d;
-        if (d) h.querySelector('.dia-res').textContent = `${plural(d.n, 'movimiento', 'movimientos')} · ${cop(d.t)}`;
-      });
       const filtrado = filtro.q || filtro.grupo || filtro.persona || filtro.cuenta;
       node.querySelector('#total-mov').textContent = cop(total);
       node.querySelector('#total-etiqueta').textContent = filtrado ? `Total filtrado (${visibles} de ${filas.length})` : 'Total';

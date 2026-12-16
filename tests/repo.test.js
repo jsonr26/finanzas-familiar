@@ -188,6 +188,20 @@ describe('repo', () => {
     expect(repo.comprasTarjeta(sin).find((c) => c.id === id).proxima).toBe(202612);
   });
 
+  it('compras: por defecto la última registrada primero; opcionalmente por fecha de compra', () => {
+    const t = repo.crearTarjeta({ nombre: 'Visa' });
+    const nueva = (descripcion, fecha) => repo.guardarCompra({ tarjeta_id: t, fecha, descripcion, monto: 100, num_cuotas: 1 });
+    const a = nueva('A', '2026-12-20');
+    nueva('B', '2026-10-01');
+    nueva('C', '2026-11-15');
+    const nombres = (orden) => repo.comprasTarjeta(t, orden).map((c) => c.descripcion);
+    expect(nombres()).toEqual(['C', 'B', 'A']);
+    expect(nombres('fecha')).toEqual(['A', 'C', 'B']);
+    repo.actualizarCompra({ id: a, fecha: '2026-09-01', descripcion: 'A', monto: 100, num_cuotas: 1 });
+    expect(nombres()).toEqual(['C', 'B', 'A']); // editar no la mueve
+    expect(nombres('fecha')).toEqual(['C', 'B', 'A']);
+  });
+
   it('tarjeta: últimos 4 dígitos, cupo y color se guardan, se validan y vienen con fecha de pago y cuenta', () => {
     const cuenta = repo.guardarCuenta({ nombre: 'Banco Sindy', saldo_inicial: 0 });
     const t = repo.crearTarjeta({ nombre: 'Visa', cuenta_id: cuenta, fecha_pago: '2026-01-20', ultimos4: '4821', cupo: 5000000, color: 'morado' });
@@ -229,6 +243,21 @@ describe('repo', () => {
     expect(repo.ultimoRegistro().id).toBe(m2);
     repo.eliminarMovimiento(m2);
     expect(repo.ultimoRegistro()).toMatchObject({ tipo: 'movimiento', id: m1 });
+  });
+
+  it('último registro por cuenta: el anotado más recientemente en cada banco, de cualquier mes', () => {
+    const banco = repo.guardarCuenta({ nombre: 'Banco', saldo_inicial: 0 });
+    const otro = repo.guardarCuenta({ nombre: 'Nequi', saldo_inicial: 0 });
+    repo.guardarCuenta({ nombre: 'Vacía', saldo_inicial: 0 });
+    const sueldo = repo.guardarConcepto({ tipo: 'ingreso', nombre: 'Sueldo' });
+    const mercado = repo.guardarConcepto({ tipo: 'gasto_variable', nombre: 'Mercado' });
+    repo.guardarMovimiento({ fecha: '2026-12-20', concepto_id: mercado, monto: 10, cuenta_id: banco });
+    const viejo = repo.guardarMovimiento({ fecha: '2026-09-01', concepto_id: mercado, monto: 20, cuenta_id: banco }); // anotado después
+    const ing = repo.guardarIngreso({ anio: 2026, mes: 10, quincena: 1, concepto_id: sueldo, clase: 'sueldo', monto: 30, cuenta_id: otro });
+    repo.guardarMovimiento({ fecha: '2026-12-22', concepto_id: mercado, monto: 40 }); // sin cuenta: no cuenta
+    const lista = repo.ultimosPorCuenta().map((u) => [u.cuenta, u.tipo, u.id]);
+    expect(lista).toHaveLength(2);
+    expect(lista).toEqual(expect.arrayContaining([['Banco', 'movimiento', viejo], ['Nequi', 'ingreso', ing]]));
   });
 
   it('tarjetaDeConcepto identifica el concepto de una tarjeta activa y nada más', () => {
