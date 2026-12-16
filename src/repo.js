@@ -490,6 +490,40 @@ export function comprasTarjeta(tarjetaId, orden = 'registro') {
 }
 
 /**
+ * Las hojas «Compras» y «Cuotas» para exportar a Excel (formato de `excel.crearXLSX`), de una tarjeta o de todas las activas.
+ * `orden` es el de la lista «Compras»; con varias tarjetas se aplica sobre todas juntas.
+ */
+export function hojasCompras({ tarjetaId = null, orden = 'registro' } = {}) {
+  const compras = tarjetas().filter((t) => tarjetaId === null || t.id === tarjetaId)
+    .flatMap((t) => comprasTarjeta(t.id).map((c) => ({ ...c, tarjeta: t.nombre })))
+    .sort((a, b) => (orden === 'fecha' ? b.fecha.localeCompare(a.fecha) : 0) || b.id - a.id);
+  const cuotas = compras.flatMap((c) => all(
+    `SELECT q.*, m.fecha AS fecha_pago FROM cuotas_tarjeta q LEFT JOIN movimientos m ON m.id = q.movimiento_id
+      WHERE q.compra_id = ? ORDER BY q.numero`, [c.id]).map((q) => ({ ...q, compra: c })));
+  const pendiente = new Map();
+  for (const q of cuotas) if (q.movimiento_id === null) pendiente.set(q.compra_id, (pendiente.get(q.compra_id) ?? 0) + q.valor);
+  const col = (titulo, tipo, ancho) => ({ titulo, tipo, ancho });
+  return [
+    {
+      nombre: 'Compras',
+      columnas: [col('Tarjeta', 'texto', 22), col('Fecha de compra', 'fecha', 17), col('Descripción', 'texto', 32), col('Valor', 'dinero', 15),
+        col('Interés mensual', 'porcentaje', 16), col('Cuotas', 'numero', 9), col('Cuotas pagadas', 'numero', 16), col('Saldo pendiente', 'dinero', 17),
+        col('Conceptos que cubre', 'texto', 30)],
+      filas: compras.map((c) => [c.tarjeta, c.fecha, c.descripcion, c.monto, c.tasa_mensual, c.n, c.pagadas, pendiente.get(c.id) ?? 0,
+        c.cubre.map((x) => x.nombre).join(', ')]),
+    },
+    {
+      nombre: 'Cuotas',
+      columnas: [col('Tarjeta', 'texto', 22), col('Compra', 'texto', 32), col('Fecha de compra', 'fecha', 17), col('Cuota', 'numero', 8),
+        col('Mes de cobro', 'mes', 15), col('Capital', 'dinero', 15), col('Interés', 'dinero', 12), col('Valor', 'dinero', 15),
+        col('Estado', 'texto', 12), col('Fecha de pago', 'fecha', 16)],
+      filas: cuotas.map((q) => [q.compra.tarjeta, q.compra.descripcion, q.compra.fecha, q.numero, inicioMes(q.anio, q.mes), q.capital, q.interes, q.valor,
+        q.movimiento_id === null ? 'Pendiente' : 'Pagada', q.fecha_pago]),
+    },
+  ];
+}
+
+/**
  * Conceptos de gasto que una compra con tarjeta puede «cubrir»: no los quincenales (no se sabría cuál de sus dos
  * pagos cubre) ni los de tarjetas o autopréstamos (ya son deuda con cuotas propias).
  */

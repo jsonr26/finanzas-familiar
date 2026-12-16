@@ -3,6 +3,7 @@ import { cop, parseMonto, hoyISO, MESES, claveMes, calendarioCuotas, primeraCuot
 import { esc, el, formulario, confirmar, alerta, intentar } from '../ui.js';
 import { periodo } from '../periodo.js';
 import { PALETA, NOMBRE_COLOR } from '../colores.js';
+import { crearXLSX } from '../excel.js';
 
 // Cuotas marcadas para pagar; se conserva al re-renderizar (las pagadas dejan de existir como pendientes).
 const seleccion = new Set();
@@ -43,6 +44,19 @@ const leerCubre = (lista) => (lista ?? []).map((x) => {
   if (!Number.isFinite(monto)) throw new Error('Indica el monto de la compra que cubre cada concepto marcado.');
   return { concepto_id: x.id, monto };
 });
+
+/** Descarga las compras y sus cuotas en un .xlsx (de una tarjeta, o de todas si no se indica). Solo lee. */
+function descargarExcel(tarjeta = null) {
+  return intentar(() => {
+    const hojas = repo.hojasCompras({ tarjetaId: tarjeta?.id ?? null, orden: ordenCompras });
+    if (!hojas[0].filas.length) throw new Error('Aún no hay compras para descargar.');
+    const nombre = (tarjeta?.nombre ?? 'tarjetas').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    const url = URL.createObjectURL(new Blob([crearXLSX(hojas)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    const a = Object.assign(document.createElement('a'), { href: url, download: `compras-${nombre || 'tarjeta'}-${hoyISO()}.xlsx` });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+}
 
 async function nuevaTarjeta(rerender) {
   const v = await formulario({
@@ -312,7 +326,8 @@ export default {
             ${pct !== null ? `<div class="kpi"><small>Cupo usado · ${pct} %</small><b>${cop(Math.max(0, t.cupo - t.pendiente))}</b> <span class="muted">disponible de ${cop(t.cupo)}</span></div>` : ''}
           </div>
           <div class="tj-botones"><button class="secondary" data-edit data-compra="${t.id}">+ Compra</button>
-            <button class="link" data-edit data-tarjeta="${t.id}">Editar tarjeta</button></div></div>
+            <button class="link" data-edit data-tarjeta="${t.id}">Editar tarjeta</button>
+            <button class="link" data-excel="${t.id}">⬇ Descargar Excel</button></div></div>
         ${t.pendientes.length ? `<div class="fila"><button class="link" data-hasta="${t.id}">Seleccionar lo vencido hasta ${MESES[mes - 1].toLowerCase()}</button>
             <button class="link" data-ninguna="${t.id}">Quitar selección</button></div>
           <table><thead><tr><th></th><th>Cobro</th><th>Compra</th><th>Cuota</th><th class="num">Capital</th><th class="num">Interés</th><th class="num">Valor</th></tr></thead>
@@ -337,8 +352,10 @@ export default {
       ? `<div><div class="fila"><button class="link" id="volver">← Todas las tarjetas</button></div>${tarjetaHTML(detalle)}</div>`
       : `<div><div class="tj-lista">${tarjetas.map((t) => dibujo(t)).join('')}
           <button class="tj-nueva" data-edit id="nueva-tarjeta"><span>+</span>Nueva tarjeta</button></div>
+        ${tarjetas.length ? '<div class="fila"><span class="sp"></span><button class="secondary" id="excel-todas">⬇ Descargar Excel (todas las tarjetas)</button></div>' : ''}
         ${tarjetas.length ? '<p class="muted">Haz clic en una tarjeta para ver sus cuotas, compras y pagos.</p>' : '<div class="card"><p class="muted">Aún no hay tarjetas. Crea una y registra sus compras (con cuotas e intereses) para decidir qué pagar cada mes.</p></div>'}</div>`);
     node.querySelector('#nueva-tarjeta')?.addEventListener('click', () => nuevaTarjeta(rerender));
+    node.querySelector('#excel-todas')?.addEventListener('click', () => descargarExcel());
     node.querySelector('#volver')?.addEventListener('click', () => { abierta = null; rerender(); });
     node.querySelectorAll('[data-abrir]').forEach((c) => {
       const abrir = () => { abierta = Number(c.dataset.abrir); rerender(); };
@@ -356,6 +373,7 @@ export default {
     for (const t of detalle ? [detalle] : []) {
       node.querySelector(`[data-compra="${t.id}"]`).onclick = () => nuevaCompra(t.id, rerender);
       node.querySelector(`[data-tarjeta="${t.id}"]`).onclick = () => editarTarjeta(t, rerender);
+      node.querySelector(`[data-excel="${t.id}"]`).onclick = () => descargarExcel(t);
       const comprasDe = repo.comprasTarjeta(t.id);
       node.querySelectorAll(`[data-t="${t.id}"] button[data-editar-compra]`).forEach((b) => (b.onclick = () => editarCompra(comprasDe.find((c) => c.id === Number(b.dataset.editarCompra)), rerender)));
       if (t.pendientes.length) {
