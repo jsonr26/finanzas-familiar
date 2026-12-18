@@ -403,3 +403,22 @@ table.hoja td:has(input) { padding:0; overflow:visible; }
 .hoja-estado { display:flex; gap:18px; padding:8px 4px; font-size:13.5px; min-height:20px; }
 .hoja-ayuda { font-size:12.5px; margin-top:4px; }
 table.hoja td.ref { outline:2px dashed var(--c-fijo); outline-offset:-2px; background-image:linear-gradient(color-mix(in srgb, var(--c-fijo) 14%, transparent), color-mix(in srgb, var(--c-fijo) 14%, transparent)); }
+
+/* Planear año (Presupuesto) */
+.plan-scroll { overflow:auto; max-height:72vh; padding:0; }
+table.plan { font-size:13px; }
+table.plan th, table.plan td { padding:5px 6px; }
+table.plan thead th { position:sticky; top:0; z-index:2; background:var(--card); }
+table.plan .plan-nombre { position:sticky; left:0; z-index:1; background:var(--card); text-align:left; text-transform:none; letter-spacing:0; font-size:13px; color:var(--ink); white-space:nowrap; font-weight:500; }
+table.plan thead .plan-nombre { z-index:3; }
+table.plan .plan-nombre .icon { width:24px; height:24px; font-size:12px; vertical-align:middle; }
+table.plan .plan-grupo > * { font-weight:700; background:var(--hover); }
+table.plan td input { width:92px; padding:4px 6px; text-align:right; font-variant-numeric:tabular-nums; border-radius:7px; }
+td.o-manual input, td.o-manual span { color:var(--brand); font-weight:600; }
+td.o-manual input { border-color:var(--brand); }
+td.o-guardado input { background:var(--brand-soft); }
+td.o-fijo span { color:var(--muted); }
+.plan-leyenda i { display:inline-block; width:12px; height:12px; border-radius:4px; border:1px solid var(--line); margin:0 2px 0 10px; vertical-align:-1px; }
+.plan-leyenda .o-manual { border:2px solid var(--brand); }
+.plan-leyenda .o-guardado { background:var(--brand-soft); }
+.plan-leyenda .o-fijo { background:var(--muted); }

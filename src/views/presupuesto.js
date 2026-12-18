@@ -2,6 +2,7 @@ import * as repo from '../repo.js';
 import { cop, MESES, parseMonto, montoPrevisto, estadoPresupuesto, coincide } from '../calc.js';
 import { esc, el, formulario, alerta, intentar } from '../ui.js';
 import { periodo } from '../periodo.js';
+import { renderPlanAnual } from './planAnual.js';
 
 const ETIQUETA = { ok: 'En orden', alerta: 'Cerca del tope', excedido: 'Excedido', sin: 'Sin presupuesto', progreso: 'En camino', vacio: '' };
 
@@ -26,6 +27,7 @@ async function ajustar(f, rerender) {
 // Un ingreso es una meta (llegar o pasar es bueno), igual que el ahorro; gastos y descuentos tienen tope.
 const semantica = (f) => (f.tipo === 'ingreso' || f.categoria === 'Ahorro' ? 'Ahorro' : 'Gasto');
 
+let planeando = false; // pantalla «Planear año»
 let filtroQ = ''; // filtro por nombre o grupo; se conserva al re-renderizar
 
 function filaPresupuesto(f) {
@@ -47,6 +49,7 @@ export default {
   periodo: true,
   icono: '🎯',
   render(main, { rerender }) {
+    if (planeando) { renderPlanAnual(main, { rerender, volver: () => { planeando = false; } }); return; }
     const { anio, mes } = periodo;
     const filas = repo.presupuestoMes(anio, mes);
     const suma = (lista, k) => lista.reduce((s, f) => s + f[k], 0);
@@ -68,6 +71,7 @@ export default {
 
     const node = el(`<div>
       <div class="fila"><input type="search" id="f-q" placeholder="🔍  Buscar concepto o grupo…" value="${esc(filtroQ)}"><span class="sp"></span>
+        <button class="primary" id="planear" title="Presupuesto de todo el año sugerido a partir de tus registros">✨ Planear año</button>
         <button class="secondary" id="copiar" data-edit title="Copia los ajustes del mes anterior a los conceptos que aún no tienen ajuste este mes">Copiar ajustes del mes anterior</button></div>
       <div class="kpis">
         <div class="kpi ingreso"><small>Ingresos netos: presupuesto / real</small><b>${cop(netoReal)}</b> <span class="muted">de ${cop(netoPrev)}</span></div>
@@ -108,6 +112,7 @@ export default {
     };
     node.querySelector('#f-q').addEventListener('input', (e) => { filtroQ = e.target.value; aplicarFiltro(); });
     aplicarFiltro();
+    node.querySelector('#planear').onclick = () => { planeando = true; rerender(); };
     node.querySelector('#copiar').onclick = () => intentar(async () => {
       const n = repo.copiarAjustes(anio, mes);
       rerender();

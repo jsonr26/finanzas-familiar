@@ -1,5 +1,6 @@
 // Consultas y comandos de dominio sobre la base de datos.
 import { all, get, run, transaction } from './db.js';
+import { sugerir, sugeridoAnual } from './planAnual.js';
 import { inicioMes, inicioMesSig, claveMes, hoyISO, primeraCuotaPorCorte, activoEnMes, mesAnterior, saldoInicial, montoPrevisto, proyectarMeses, calendarioCuotas, estimarRendimiento, repartir, recalcularTrasAbono, interesDeAbono, vencimientoEnMes, proyectarPagosPrestamos } from './calc.js';
 
 // --- Personas ------------------------------------------------------------------
@@ -324,6 +325,71 @@ export function copiarAjustes(anio, mes) {
        SELECT ?, ?, concepto_id, monto FROM presupuesto WHERE anio = ? AND mes = ?`, [anio, mes, ant.anio, ant.mes]);
   return get('SELECT changes() AS n').n;
 }
+
+// --- Presupuesto anual sugerido ------------------------------------------------------
+/**
+ * Datos para planear un año: cada concepto de gasto con su sugerencia (a partir de los `nMeses` meses completos
+ * anteriores a `hoy`) y el estado de cada mes del año, más los ingresos netos por mes. Solo lee.
+ */
+export function datosPlanAnual(anio, nMeses = 6, hoy = hoyISO()) {
+  const actual = hoy.slice(0, 7);
+  const primero = get('SELECT MIN(substr(fecha, 1, 7)) AS k FROM movimientos').k;
+  const ventana = [];
+  let p = { anio: Number(hoy.slice(0, 4)), mes: Number(hoy.slice(5, 7)) };
+  for (let i = 0; i < nMeses; i++) {
+    p = mesAnterior(p.anio, p.mes);
+    if (primero && claveMes(p.anio, p.mes) >= primero) ventana.unshift(p);
+  }
+  const porId = (lista) => new Map(lista.map((f) => [f.id, f]));
+  const historia = ventana.map((v) => ({ clave: claveMes(v.anio, v.mes), filas: porId(gastosMes(v.anio, v.mes)) }));
+  const delAnio = Array.from({ length: 12 }, (_, i) => porId(gastosMes(anio, i + 1)));
+  const fijos = new Set(all('SELECT concepto_id AS id FROM tarjetas UNION SELECT concepto_id FROM autoprestamos').map((f) => f.id));
+  const ultimos = new Map(all(
+    `SELECT concepto_id, substr(fecha, 1, 7) AS clave, SUM(monto) AS monto FROM movimientos
+      WHERE fecha <= ? GROUP BY concepto_id, clave HAVING SUM(monto) > 0 ORDER BY clave`, [hoy],
+  ).map((f) => [f.concepto_id, f]));
+
+  const filas = [];
+  for (const c of delAnio[0].values()) {
+    const meses = delAnio.map((mapa, i) => {
+      const f = mapa.get(c.id);
+      return {
+        mes: i + 1, pasado: claveMes(anio, i + 1) < actual, activo: activoEnMes(f, anio, i + 1),
+        ajuste: f.ajuste, previsto: f.previsto, ejecutado: f.ejecutado,
+      };
+    });
+    const hist = historia.map((h) => ({ clave: h.clave, ejecutado: h.filas.get(c.id).ejecutado, previsto: h.filas.get(c.id).previsto }));
+    const fija = fijos.has(c.id);
+    const sug = fija
+      ? { tipo: 'fijo', monto: 0, confianza: 'alta', motivo: 'Cuotas ya registradas que vencen cada mes.', aviso: '' }
+      : sugerir(c, hist, ultimos.get(c.id) ?? null);
+    const sugerido = fija ? meses.map((m) => m.previsto) : sugeridoAnual(c, sug, anio);
+    // no se listan los dados de baja ni los que no tienen nada que presupuestar
+    const algo = meses.some((m, i) => m.activo && (sugerido[i] || m.previsto || m.ajuste !== null));
+    if (algo) filas.push({ id: c.id, anio, nombre: c.nombre, grupo: c.grupo ?? '', categoria: c.categoria, fija, sugerencia: sug, sugerido, meses, historia: hist });
+  }
+  filas.sort((a, b) => (a.grupo === '') - (b.grupo === '') || a.grupo.localeCompare(b.grupo) || a.nombre.localeCompare(b.nombre));
+
+  // Ingresos netos: los presupuestados del mes; si no hay, el promedio de lo recibido en los meses analizados.
+  const { neto } = mapasHistoricos();
+  const recibidos = historia.map((h) => neto[h.clave]).filter((v) => v !== undefined);
+  const promedio = recibidos.length ? Math.round(recibidos.reduce((s, v) => s + v, 0) / recibidos.length) : 0;
+  const ingresos = Array.from({ length: 12 }, (_, i) => {
+    const lineas = ingresosPresupuestoMes(anio, i + 1);
+    const pasado = claveMes(anio, i + 1) < actual;
+    if (pasado) return { valor: neto[claveMes(anio, i + 1)] ?? 0, estimado: false };
+    return lineas.some((f) => f.previsto)
+      ? { valor: lineas.reduce((t, f) => t + (f.tipo === 'descuento' ? -f.previsto : f.previsto), 0), estimado: false }
+      : { valor: promedio, estimado: true };
+  });
+  return { anio, filas, ingresos, historia: historia.map((h) => h.clave) };
+}
+
+/** Guarda el plan como ajustes de cada mes (no toca el monto base de los conceptos). Todo o nada. */
+export const guardarPlanAnual = (cambios) => transaction(() => {
+  for (const c of cambios) guardarAjuste(c.anio, c.mes, c.concepto_id, c.monto);
+  return cambios.length;
+});
 
 /**
  * Proyección de saldo para n meses desde (anio, mes). Gastos y ahorro: lo presupuestado de cada mes
