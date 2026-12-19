@@ -1208,16 +1208,57 @@ describe('abonos a tarjeta', () => {
     expect(repo.abonosTarjeta(t)).toHaveLength(0);
   });
 
+  it('reducir el plazo mantiene la cuota y deja el sobrante en la última', () => {
+    conDosPagadas();
+    abonar(150_000);
+    expect(pendientes()).toEqual([...Array(8).fill(100_000), 50_000]);
+    abonar(100_000);   // la última, más pequeña, no cambia la cuota de referencia
+    expect(pendientes()).toEqual([...Array(7).fill(100_000), 50_000]);
+  });
+
+  it('reducir el plazo con interés mantiene la cuota', () => {
+    compra('Cara', 1_000_000, 12, { tasa_mensual: 0.02 });
+    const cuota = pendientes()[0];
+    abonar(300_000);
+    const nuevas = pendientes();
+    expect(nuevas.slice(0, -1).every((v) => v === cuota)).toBe(true);
+    expect(nuevas.at(-1)).toBeLessThanOrEqual(cuota);
+    expect(repo.cuotasPendientes(t).reduce((s, q) => s + q.capital, 0)).toBe(700_000);
+  });
+
   it('paga primero las cuotas del mes, el resto va a la compra elegida, desde dos cuentas', () => {
     compra('Nevera'); compra('TV', 600_000, 6);
     const tv = repo.comprasConPendientes(t).find((c) => c.descripcion === 'TV').id;
-    const { movimiento } = abonar(500_000, { pagarMes: true, destino: [{ compra_id: tv, monto: 0 }], otras: [{ cuenta_id: nu, monto: 200_000 }] });
+    const { movimiento } = abonar(500_000, { pagarMes: true, destino: [{ compra_id: tv, monto: 300_000 }], otras: [{ cuenta_id: nu, monto: 200_000 }] });
     expect(repo.movimientosMes(2026, 10).map((m) => m.monto).sort()).toEqual([200_000, 300_000]);
     const debe = (d) => repo.comprasConPendientes(t).find((c) => c.descripcion === d).pendientes.reduce((s, q) => s + q.capital, 0);
     expect([debe('Nevera'), debe('TV')]).toEqual([1_100_000, 200_000]);
     repo.eliminarMovimiento(movimiento);
     expect([debe('Nevera'), debe('TV')]).toEqual([1_200_000, 600_000]);
     expect(repo.movimientosMes(2026, 10)).toHaveLength(0);
+  });
+
+  it('cubre primero las compras a 1 cuota y reparte el resto con los valores escritos', () => {
+    compra('Nevera'); compra('TV', 600_000, 6);
+    compra('Mercado', 250_000, 1); compra('Gasolina', 100_000, 1, { primera: '2026-11-01' });
+    const id = (d) => repo.comprasTarjeta(t).find((c) => c.descripcion === d).id;
+    const debe = (d) => repo.comprasTarjeta(t).find((c) => c.descripcion === d).monto
+      - repo.cuotasPagadas(t).filter((q) => q.descripcion === d).reduce((s, q) => s + q.capital, 0) - repo.comprasTarjeta(t).find((c) => c.descripcion === d).abonado;
+    const opciones = (a, b) => ({ pagarMes: true, primeroUnaCuota: true, destino: [{ compra_id: id('Nevera'), monto: a }, { compra_id: id('TV'), monto: b }] });
+    expect(() => abonar(900_000, opciones(200_000, 100_000))).toThrow(/Faltan 50\.000/);
+    expect(() => abonar(900_000, opciones(300_000, 100_000))).toThrow(/pasaste por 50\.000/);
+    abonar(900_000, opciones(250_000, 100_000));   // 350.000 a 1 cuota, 200.000 del mes y 350.000 repartidos
+    expect([debe('Mercado'), debe('Gasolina'), debe('Nevera'), debe('TV')]).toEqual([0, 0, 850_000, 400_000]);
+  });
+
+  it('si no alcanza para las de 1 cuota, paga las más antiguas y ahí termina', () => {
+    compra('Nevera');
+    compra('Mercado', 250_000, 1); compra('Gasolina', 100_000, 1);
+    const a = abonar(300_000, { pagarMes: true, primeroUnaCuota: true });
+    const pend = () => repo.comprasConPendientes(t).map((c) => [c.descripcion, c.pendientes.reduce((s, q) => s + q.valor, 0)]);
+    expect(pend()).toEqual([['Nevera', 1_200_000], ['Gasolina', 50_000]]);
+    repo.deshacerAbono(a.id);
+    expect(pend()).toEqual([['Nevera', 1_200_000], ['Mercado', 250_000], ['Gasolina', 100_000]]);
   });
 
   it('sin elegir compra reparte primero a la de tasa más alta; los cargos no bajan la deuda', () => {

@@ -15,17 +15,19 @@ export const opciones = (items, valor, { vacio } = {}) =>
 
 /**
  * Formulario modal.
- * campos: [{name,label,type:'text'|'number'|'date'|'select'|'buscar'|'checkbox'|'money'|'decimal'|'textarea'|'lista-monto'|'reparto', value, options, required, placeholder}]
+ * campos: [{name,label,type:'text'|'number'|'date'|'select'|'buscar'|'checkbox'|'money'|'decimal'|'textarea'|'lista-monto'|'reparto'|'montos', value, options, required, placeholder}]
  * `buscar` es un `select` con buscador (mismas `options`, `vacio`, `agregar`): se escribe para filtrar, flechas/Enter para elegir.
  * `money` da formato de miles al escribir y acepta operaciones (`1.200.000 + 350.000 * 2`, Enter las convierte en su resultado; el botón 🧮 aparece al editar el campo); `decimal` es un número libre (tasas, porcentajes).
  * `lista-monto` ({items:[{id,label,sugerido}], value:[{id,monto}]}): lista con buscador de casillas, cada una con su monto; devuelve [{id, monto}] (monto como texto) solo de las marcadas.
  * `reparto` ({options, agregarFila}): filas opcionales de cuenta + valor que se agregan con un botón; devuelve [{cuenta_id, monto}] (texto).
+ * `montos` ({items:[{id,label}], estado(valores)}): un campo de valor por fila; devuelve [{id, monto}] (texto) de las escritas.
+ *   `estado` se evalúa en vivo (requiere `vistaPrevia`) y devuelve { resumen, pie, filas: {id: {nota, oculta}} }.
  * `vistaPrevia(valores)` devuelve HTML que se actualiza en vivo debajo de los campos (o '' para ocultarlo).
  * Devuelve una promesa con el objeto de valores, o null si se cancela.
  * Con `otro` ('Guardar y agregar otro') aparece un segundo botón de envío y el resultado trae `__otro: true` si se usó.
  */
 /** HTML de los campos de un formulario (el mismo en el cuadro modal y en las barras de registro rápido). */
-export const camposHTML = (campos) => campos.map((c) => (c.type === 'lista-monto' || c.type === 'buscar' || c.type === 'reparto'
+export const camposHTML = (campos) => campos.map((c) => (c.type === 'lista-monto' || c.type === 'buscar' || c.type === 'reparto' || c.type === 'montos'
   ? `<div class="campo"><span>${esc(c.label)}</span>${controlHTML(c)}</div>`
   : `<label class="campo ${c.type === 'checkbox' ? 'chk' : ''}"><span>${esc(c.label)}</span>${controlHTML(c)}</label>`)).join('');
 
@@ -61,6 +63,11 @@ export function enlazarFormulario(form, campos, vistaPrevia = null) {
           .map((f) => ({ id: Number(f.dataset.id), monto: valorDinero(f.querySelector('[data-lm-monto]').value) }));
         continue;
       }
+      if (c.type === 'montos') {
+        out[c.name] = [...form.querySelectorAll(`[data-mt="${c.name}"] .mt-fila`)].filter((f) => !f.hidden && f.querySelector('input').value.trim())
+          .map((f) => ({ id: Number(f.dataset.id), monto: valorDinero(f.querySelector('input').value) }));
+        continue;
+      }
       if (c.type === 'reparto') {
         out[c.name] = [...form.querySelectorAll(`[data-rp="${c.name}"] .rp-fila`)].map((f) => ({
           cuenta_id: f.querySelector('select').value, monto: valorDinero(f.querySelector('input').value) }));
@@ -76,6 +83,16 @@ export function enlazarFormulario(form, campos, vistaPrevia = null) {
   const previa = form.querySelector('.previa');
   const actualizarPrevia = () => {
     if (!previa || !vistaPrevia) return;
+    for (const c of campos.filter((x) => x.type === 'montos' && x.estado)) {
+      const caja = form.querySelector(`[data-mt="${c.name}"]`), s = c.estado(leer());
+      for (const f of caja.querySelectorAll('.mt-fila')) {
+        const fila = s.filas?.[f.dataset.id] ?? {};
+        f.hidden = !!fila.oculta;
+        f.querySelector('small').textContent = fila.nota ?? '';
+      }
+      caja.querySelector('.mt-resumen').innerHTML = s.resumen ?? '';
+      caja.querySelector('.mt-pie').innerHTML = s.pie ?? '';
+    }
     let html = '';
     try { html = vistaPrevia(leer()) || ''; } catch { html = ''; }
     previa.innerHTML = html;
@@ -287,6 +304,10 @@ function controlHTML(c) {
       return `<div class="lista-monto" data-lm="${esc(c.name)}"><input type="search" data-lm-buscar placeholder="🔍  ${esc(c.buscar ?? 'Buscar concepto…')}" autocomplete="off">
         <div class="lm-filas">${filas || '<p class="muted">No hay opciones disponibles.</p>'}</div></div>`;
     }
+    case 'montos': return `<div class="montos" data-mt="${esc(c.name)}"><div class="mt-resumen"></div>
+      ${c.items.map((it) => `<label class="mt-fila" data-id="${it.id}"><span>${esc(it.label)}<small class="muted"></small></span>
+        <input data-fmt="money" inputmode="decimal" autocomplete="off" placeholder="0"></label>`).join('')}
+      <div class="mt-pie"></div></div>`;
     case 'reparto': return `<div class="reparto" data-rp="${esc(c.name)}"><div class="rp-filas"></div>
       <template><div class="rp-fila"><select aria-label="Otra cuenta">${opciones(c.options, '', { vacio: 'Cuenta…' })}</select>
         <input data-fmt="money" inputmode="decimal" autocomplete="off" placeholder="Valor" aria-label="Valor desde esa cuenta">

@@ -42,7 +42,7 @@ const mesCorto = (anio, mes) => `${MESES[mes - 1].slice(0, 3).toLowerCase()} ${a
 const deudaDe = (cuotas) => cuotas.reduce((s, q) => s + q.capital, 0);
 /** «deuda · próxima cuota · en cuántas · hasta cuándo» de una lista de cuotas pendientes. */
 const resumenCuotas = (cuotas) => (cuotas.length
-  ? `${cop(deudaDe(cuotas))} en ${cuotas.length} cuota${cuotas.length === 1 ? '' : 's'} · próxima ${cop(cuotas[0].valor)} (${mesCorto(cuotas[0].anio, cuotas[0].mes)}) · termina ${mesCorto(cuotas.at(-1).anio, cuotas.at(-1).mes)}`
+  ? `${cop(deudaDe(cuotas))} en ${cuotas.length} cuota${cuotas.length === 1 ? '' : 's'} · próxima ${cop(cuotas[0].valor)} (${mesCorto(cuotas[0].anio, cuotas[0].mes)})${cuotas.at(-1).valor !== cuotas[0].valor ? ` · última ${cop(cuotas.at(-1).valor)}` : ''} · termina ${mesCorto(cuotas.at(-1).anio, cuotas.at(-1).mes)}`
   : 'Saldada ✓');
 const antesDespues = (nombre, antes, despues, extra = '') => `<p style="margin:8px 0 0"><b>${esc(nombre)}</b>${extra}<br>
   <span class="muted">Antes: ${resumenCuotas(antes)}</span><br>Queda: ${resumenCuotas(despues)}</p>`;
@@ -51,11 +51,33 @@ async function abonar(t, rerender) {
   const compras = repo.comprasConPendientes(t.id);
   if (!compras.length) return alerta('Esta tarjeta no tiene saldo pendiente.');
   const numero = (x) => (x ? parseMonto(x) : 0);
+  const deUnaCuota = new Set(compras.filter((c) => c.num_cuotas === 1).map((c) => c.id));
   const datos = (v) => ({
-    fecha: v.fecha, monto: numero(v.monto), cargos: numero(v.cargos), pagarMes: v.pagarMes, efecto: v.efecto,
-    destino: (v.destino ?? []).map((d) => ({ compra_id: d.id, monto: numero(d.monto) })),
+    fecha: v.fecha, monto: numero(v.monto), cargos: numero(v.cargos), pagarMes: v.pagarMes, primeroUnaCuota: v.primeroUnaCuota, efecto: v.efecto,
+    destino: (v.destino ?? []).filter((d) => !(v.primeroUnaCuota && deUnaCuota.has(d.id))).map((d) => ({ compra_id: d.id, monto: numero(d.monto) })),
   });
   const plan = (v) => planearAbono({ compras, ...datos(v) });
+  /** Lo que se ve alrededor de los campos por compra: qué se cubre antes, cuánto debe cada una y cuánto falta repartir. */
+  const estadoReparto = (x) => {
+    const d = datos(x);
+    const hayValor = d.monto > 0 && !!d.fecha;
+    const p = planearAbono({ compras, ...d, monto: hayValor ? d.monto : 1, fecha: d.fecha || hoyISO(), pagarMes: hayValor && d.pagarMes, destino: [] });
+    const filas = Object.fromEntries(compras.map((c) => [c.id, {
+      oculta: d.primeroUnaCuota && deUnaCuota.has(c.id),
+      nota: `debe ${cop(hayValor && c.id in p.debe ? p.debe[c.id] : deudaDe(c.pendientes))}`,
+    }]));
+    if (!hayValor) return { filas };
+    const cubiertas = d.primeroUnaCuota ? p.porCompra.filter((y) => deUnaCuota.has(y.compra_id)).map((y) => compras.find((c) => c.id === y.compra_id).descripcion) : [];
+    const resumen = [
+      d.primeroUnaCuota ? `Compras a 1 cuota: <b>${cop(p.unaCuota)}</b>${cubiertas.length ? ` <span class="muted">(${esc(cubiertas.join(', '))})</span>` : ''}` : '',
+      p.delMes ? `Cuotas del mes y vencidas: <b>${cop(p.delMes)}</b>` : '',
+    ].filter(Boolean).join('<br>');
+    const escrito = d.destino.reduce((s, y) => s + (y.monto > 0 ? y.monto : 0), 0);
+    const falta = Math.round(p.sobrante - escrito);
+    const pie = falta < 0 ? `<p class="err">Te pasaste por ${cop(-falta)}</p>`
+      : `Por repartir: <b>${cop(falta)}</b>${falta === 0 ? ' ✓' : escrito ? '' : ' <span class="muted">· si no escribes nada, se reparte solo</span>'}`;
+    return { resumen, filas, pie };
+  };
   const v = await formulario({
     titulo: `Abonar a ${t.nombre}`,
     textoOk: 'Registrar abono',
@@ -64,11 +86,12 @@ async function abonar(t, rerender) {
       { name: 'fecha', label: 'Fecha', type: 'date', value: hoyISO(), required: true },
       { name: 'cuenta_id', label: 'Sale de la cuenta', type: 'select', options: cuentasOpc(), vacio: '—', value: t.cuenta_id },
       campoOtras(),
+      { name: 'cargos', label: 'Intereses o cargos incluidos en el abono (no bajan la deuda)', type: 'money' },
+      { name: 'primeroUnaCuota', label: 'Primero cubrir las compras a 1 cuota', type: 'checkbox', value: false },
       { name: 'pagarMes', label: 'Primero pagar las cuotas del mes y las vencidas', type: 'checkbox', value: true },
       { name: 'efecto', label: 'Con lo que sobre, el banco va a', type: 'select', options: EFECTOS_ABONO },
-      { name: 'destino', label: 'Compras que reciben el sobrante (sin marcar, se reparte solo)', type: 'lista-monto', buscar: 'Buscar compra…', sinMonto: 'el resto',
-        items: compras.map((c) => ({ id: c.id, label: `${c.descripcion} · debe ${cop(deudaDe(c.pendientes))}` })) },
-      { name: 'cargos', label: 'Intereses o cargos incluidos en el abono (no bajan la deuda)', type: 'money' },
+      { name: 'destino', label: '¿Cuánto le abonas a cada deuda?', type: 'montos', estado: estadoReparto,
+        items: compras.map((c) => ({ id: c.id, label: c.descripcion })) },
       { name: 'nota', label: 'Nota', type: 'text', value: `Abono ${t.nombre}` },
     ],
     validar: (x) => plan(x).error || reparto(x, numero(x.monto)).error,
@@ -77,7 +100,7 @@ async function abonar(t, rerender) {
       if (!(d.monto > 0) || !d.fecha) return '';
       const p = plan(x);
       if (p.error) return `<p class="err">${esc(p.error)}</p>`;
-      return `${d.pagarMes && p.delMes ? `<p style="margin:0">Cuotas del mes y vencidas: <b>${cop(p.delMes)}</b></p>` : ''}${p.porCompra.map((pc) => {
+      return `${p.porCompra.map((pc) => {
         const c = compras.find((y) => y.id === pc.compra_id);
         const quedan = pc.despues.filter((q) => !pc.pagar.includes(q.id));
         return antesDespues(c.descripcion, c.pendientes, quedan, pc.pagar.length ? ` <span class="muted">· ${pc.pagar.length} cuota${pc.pagar.length === 1 ? '' : 's'} pagada${pc.pagar.length === 1 ? '' : 's'}</span>` : '');

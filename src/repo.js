@@ -838,11 +838,11 @@ function anotarAbono(datos, porCompra, cambiar) {
 }
 
 /** Abono a la tarjeta (ver `calc.planearAbono`): un movimiento por cuenta y las cuotas rehechas, todo o nada. */
-export function abonarTarjeta({ tarjeta_id, fecha, monto, cargos = 0, pagarMes = true, efecto = 'plazo', destino = [], cuenta_id, otras, nota }) {
+export function abonarTarjeta({ tarjeta_id, fecha, monto, cargos = 0, pagarMes = true, primeroUnaCuota = false, efecto = 'plazo', destino = [], cuenta_id, otras, nota }) {
   const t = get('SELECT * FROM tarjetas WHERE id=?', [tarjeta_id]);
   if (!t) throw new Error('Tarjeta no encontrada.');
   return transaction(() => {
-    const plan = planearAbono({ compras: comprasConPendientes(tarjeta_id), fecha, monto, cargos, pagarMes, efecto, destino });
+    const plan = planearAbono({ compras: comprasConPendientes(tarjeta_id), fecha, monto, cargos, pagarMes, primeroUnaCuota, efecto, destino });
     if (plan.error) throw new Error(plan.error);
     const movimiento = registrarPago({ total: monto, fecha, concepto_id: t.concepto_id, cuenta_id, otras, nota });
     const id = anotarAbono({ tarjeta_id, movimiento_id: movimiento, fecha, tipo: 'abono', efecto, monto, cargos }, plan.porCompra, () => {

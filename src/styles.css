@@ -187,6 +187,11 @@ textarea { resize:vertical; min-height:70px; }
 .rp-filas:empty { display:none; }
 .rp-fila { display:grid; grid-template-columns:1fr 130px auto; gap:10px; align-items:center; }
 .rp-fila input { text-align:right; }
+.montos { display:flex; flex-direction:column; gap:8px; color:var(--ink); font-weight:400; }
+.mt-fila { display:grid; grid-template-columns:1fr 130px; gap:10px; align-items:center; font-size:14px; }
+.mt-fila[hidden] { display:none; }
+.mt-fila span { display:flex; flex-direction:column; }
+.mt-fila input { text-align:right; }
 
 /* Campo con buscador (ui.js, type: 'buscar') */
 .buscar { display:flex; flex-direction:column; gap:6px; }

@@ -518,42 +518,77 @@ export const EFECTOS_ABONO = [
 ];
 
 /**
- * Qué hace un abono a una tarjeta, sin tocar la base.
- * compras: [{id, descripcion, fecha, tasa_mensual, pendientes: [{id, anio, mes, capital, interes, valor}] (en orden)}].
- * `cargos` son intereses o cobros del banco incluidos en `monto` (no bajan deuda). Con `pagarMes`, primero se pagan las
- * cuotas del mes del abono y las vencidas. El sobrante va a `destino` ([{compra_id, monto}]; una sola puede ir sin monto y
- * recibe el resto) o, si va vacío, se reparte por tasa más alta y luego compra más antigua, con el `efecto` elegido.
- * Devuelve { error, delMes, porCompra: [{compra_id, despues, pagar: [ids], capital}] }: `despues` son las cuotas que quedan
- * sin pagar antes del abono (las de `pagar` salen pagadas) y `capital` lo abonado sin pasar por una cuota.
+ * Cuotas para `capital` pagando lo mismo que se venía pagando (la mediana de las pendientes, que ignora una primera o
+ * última más pequeña): todas iguales y la última con lo que falte. Nunca más cuotas que las que había.
  */
-export function planearAbono({ compras, fecha, monto, cargos = 0, pagarMes = true, efecto = 'plazo', destino = [] }) {
+function conLaMismaCuota(capital, pendientes, tasaMensual = 0) {
+  const cuota = pendientes.map((q) => q.valor).sort((a, b) => a - b)[Math.floor(pendientes.length / 2)];
+  const out = [];
+  let saldo = capital;
+  while (saldo > 0.005 && out.length < pendientes.length) {
+    const interes = Math.round(saldo * tasaMensual);
+    let k = Math.min(saldo, cuota - interes);
+    // unos pesos de redondeo no forman una cuota aparte
+    if (saldo - k <= pendientes.length || out.length === pendientes.length - 1) k = saldo;
+    out.push({ capital: k, interes, valor: k + interes });
+    saldo -= k;
+  }
+  return out;
+}
+
+/**
+ * Qué hace un abono a una tarjeta, sin tocar la base.
+ * compras: [{id, descripcion, fecha, num_cuotas, tasa_mensual, pendientes: [{id, anio, mes, capital, interes, valor}] (en orden)}].
+ * `cargos` son intereses o cobros del banco incluidos en `monto` (no bajan deuda). Con `primeroUnaCuota` se cubren antes
+ * que nada las compras a 1 cuota (aunque se cobren después), de la más antigua a la más nueva; si no alcanza, ahí termina.
+ * Con `pagarMes`, luego se pagan las cuotas del mes del abono y las vencidas. El sobrante va a `destino`
+ * ([{compra_id, monto}], que debe sumar exactamente el sobrante) o, si va vacío, se reparte por tasa más alta y luego
+ * compra más antigua, con el `efecto` elegido.
+ * Devuelve { error, unaCuota, delMes, sobrante, debe: {compra_id: máximo que admite},
+ *   porCompra: [{compra_id, despues, pagar: [ids], capital}] }: `despues` son las cuotas que quedan (las de `pagar` salen
+ * pagadas) y `capital` lo abonado sin pasar por una cuota.
+ */
+export function planearAbono({ compras, fecha, monto, cargos = 0, pagarMes = true, primeroUnaCuota = false, efecto = 'plazo', destino = [] }) {
   const mes = fecha.slice(0, 7);
-  const falla = (error) => ({ error, delMes: 0, porCompra: [] });
+  const info = { unaCuota: 0, delMes: 0, sobrante: 0, debe: {} };
+  const falla = (error) => ({ ...info, error, porCompra: [] });
   const cifra = (n) => Math.round(n).toLocaleString('es-CO');
   const suma = (lista, k) => lista.reduce((t, q) => t + q[k], 0);
   if (!(monto > 0)) return falla('El abono debe ser mayor que cero.');
   if (!(cargos >= 0) || cargos > monto) return falla('Los intereses o cargos no pueden pasar del valor del abono.');
   const estado = compras.map((c) => ({ c, filas: c.pendientes.map((q) => ({ ...q })), pagar: new Set() }));
   const libres = (e) => e.filas.filter((q) => !e.pagar.has(q.id) && claveMes(q.anio, q.mes) >= mes);
-  let resto = monto - cargos, delMes = 0;
-  if (pagarMes) {
-    for (const e of estado) {
-      for (const q of e.filas.filter((x) => claveMes(x.anio, x.mes) <= mes)) { delMes += q.valor; e.pagar.add(q.id); }
+  let resto = monto - cargos, alcanzo = true;
+  const esUnaCuota = (e) => primeroUnaCuota && e.c.num_cuotas === 1;
+  const porAntiguedad = (a, b) => a.c.fecha.localeCompare(b.c.fecha) || a.c.id - b.c.id;
+  for (const e of estado.filter(esUnaCuota).sort(porAntiguedad)) {
+    for (const q of [...e.filas]) {
+      if (resto + 0.5 >= q.valor) { e.pagar.add(q.id); resto -= q.valor; info.unaCuota += q.valor; continue; }
+      alcanzo = false;
+      const k = Math.min(Math.max(0, resto), q.capital);
+      q.capital -= k; q.valor = q.capital + q.interes; resto -= k; info.unaCuota += k;
+      if (q.capital <= 0.005) e.filas.splice(e.filas.indexOf(q), 1);
     }
-    if (delMes > resto + 0.5) return falla(`No alcanza para las cuotas del mes y vencidas (${cifra(delMes)}). Desmarca «Primero pagar» para aplicar el abono de otra forma.`);
-    resto -= delMes;
+  }
+  if (pagarMes && alcanzo) {
+    for (const e of estado.filter((x) => !esUnaCuota(x))) {
+      for (const q of e.filas.filter((x) => claveMes(x.anio, x.mes) <= mes)) { info.delMes += q.valor; e.pagar.add(q.id); }
+    }
+    if (info.delMes > resto + 0.5) return falla(`No alcanza para las cuotas del mes y vencidas (${cifra(info.delMes)}). Desmarca «Primero pagar» para aplicar el abono de otra forma.`);
+    resto -= info.delMes;
   }
   resto = Math.max(0, Math.round(resto * 100) / 100);
-  const capacidad = (e) => suma(libres(e), efecto === 'adelantar' ? 'valor' : 'capital');
+  info.sobrante = resto;
+  const capacidad = (e) => (esUnaCuota(e) ? 0 : suma(libres(e), efecto === 'adelantar' ? 'valor' : 'capital'));
+  for (const e of estado) info.debe[e.c.id] = capacidad(e);
   const asignado = new Map();
-  if (resto > 0.5 && destino.length) {
-    const vacias = destino.filter((d) => !d.monto);
-    if (vacias.length > 1) return falla('Indica cuánto va a cada compra (solo una puede quedar vacía y recibe el resto).');
-    const escrito = destino.reduce((t, d) => t + (d.monto || 0), 0);
-    for (const d of destino) asignado.set(d.compra_id, d.monto || resto - escrito);
-    if ([...asignado.values()].some((v) => !(v > 0))) return falla(`Los valores de las compras deben ser mayores que cero y sumar el sobrante (${cifra(resto)}).`);
+  const elegidos = destino.filter((d) => d.monto);
+  if (elegidos.length) {
+    if (elegidos.some((d) => !(d.monto > 0))) return falla('Los valores de las compras deben ser mayores que cero.');
+    for (const d of elegidos) asignado.set(d.compra_id, d.monto);
     const total = [...asignado.values()].reduce((t, v) => t + v, 0);
-    if (Math.abs(total - resto) > 0.5) return falla(`Las compras marcadas suman ${cifra(total)} y el sobrante es ${cifra(resto)}.`);
+    if (total - resto > 0.5) return falla(`Te pasaste por ${cifra(total - resto)}: para repartir hay ${cifra(resto)}.`);
+    if (resto - total > 0.5) return falla(`Faltan ${cifra(resto - total)} por repartir.`);
     for (const [id, v] of asignado) {
       const e = estado.find((x) => x.c.id === id);
       const tope = e ? capacidad(e) : 0;
@@ -561,7 +596,7 @@ export function planearAbono({ compras, fecha, monto, cargos = 0, pagarMes = tru
     }
   } else if (resto > 0.5) {
     let queda = resto;
-    for (const e of [...estado].sort((a, b) => b.c.tasa_mensual - a.c.tasa_mensual || a.c.fecha.localeCompare(b.c.fecha) || a.c.id - b.c.id)) {
+    for (const e of [...estado].sort((a, b) => b.c.tasa_mensual - a.c.tasa_mensual || porAntiguedad(a, b))) {
       const v = Math.min(queda, capacidad(e));
       if (v > 0) { asignado.set(e.c.id, v); queda -= v; }
     }
@@ -593,18 +628,17 @@ export function planearAbono({ compras, fecha, monto, cargos = 0, pagarMes = tru
       const capital = suma(quedan, 'capital') - x;
       e.filas = e.filas.filter((q) => !quedan.includes(q));
       if (capital <= 0.5) continue;
-      const calendario = (n) => calendarioCuotas({ monto: capital, cuotas: n, tasaMensual: e.c.tasa_mensual, anio: quedan[0].anio, mes: quedan[0].mes });
-      let n = quedan.length;
-      if (efecto === 'plazo') {
-        for (let k = 1; k < quedan.length; k++) if (calendario(k)[0].valor <= quedan[0].valor + 0.5) { n = k; break; }
-      }
+      // «cuota»: los mismos meses, recalculando el valor; «plazo»: el valor de siempre y el sobrante en la última
+      const nuevas = efecto === 'cuota'
+        ? calendarioCuotas({ monto: capital, cuotas: quedan.length, tasaMensual: e.c.tasa_mensual, anio: quedan[0].anio, mes: quedan[0].mes })
+        : conLaMismaCuota(capital, quedan, e.c.tasa_mensual);
       // cada cuota nueva ocupa el mes (y el registro) de las que había
-      e.filas.push(...calendario(n).map((q, i) => ({ id: quedan[i].id, anio: quedan[i].anio, mes: quedan[i].mes, capital: q.capital, interes: q.interes, valor: q.valor })));
+      e.filas.push(...nuevas.map((q, i) => ({ id: quedan[i].id, anio: quedan[i].anio, mes: quedan[i].mes, capital: q.capital, interes: q.interes, valor: q.valor })));
     }
   }
   const porCompra = estado.map((e) => ({
     compra_id: e.c.id, despues: e.filas, pagar: [...e.pagar],
     capital: Math.round((suma(e.c.pendientes, 'capital') - suma(e.filas, 'capital')) * 100) / 100,
   })).filter((p) => p.pagar.length || p.capital > 0);
-  return { error: porCompra.length || cargos > 0 ? null : 'El abono no cambia ninguna cuota.', delMes, porCompra };
+  return { ...info, error: porCompra.length || cargos > 0 ? null : 'El abono no cambia ninguna cuota.', porCompra };
 }
