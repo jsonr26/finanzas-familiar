@@ -15,16 +15,17 @@ export const opciones = (items, valor, { vacio } = {}) =>
 
 /**
  * Formulario modal.
- * campos: [{name,label,type:'text'|'number'|'date'|'select'|'buscar'|'checkbox'|'money'|'decimal'|'textarea'|'lista-monto', value, options, required, placeholder}]
+ * campos: [{name,label,type:'text'|'number'|'date'|'select'|'buscar'|'checkbox'|'money'|'decimal'|'textarea'|'lista-monto'|'reparto', value, options, required, placeholder}]
  * `buscar` es un `select` con buscador (mismas `options`, `vacio`, `agregar`): se escribe para filtrar, flechas/Enter para elegir.
  * `money` da formato de miles al escribir y acepta operaciones (`1.200.000 + 350.000 * 2`, Enter las convierte en su resultado; el botón 🧮 aparece al editar el campo); `decimal` es un número libre (tasas, porcentajes).
  * `lista-monto` ({items:[{id,label,sugerido}], value:[{id,monto}]}): lista con buscador de casillas, cada una con su monto; devuelve [{id, monto}] (monto como texto) solo de las marcadas.
+ * `reparto` ({options, agregarFila}): filas opcionales de cuenta + valor que se agregan con un botón; devuelve [{cuenta_id, monto}] (texto).
  * `vistaPrevia(valores)` devuelve HTML que se actualiza en vivo debajo de los campos (o '' para ocultarlo).
  * Devuelve una promesa con el objeto de valores, o null si se cancela.
  * Con `otro` ('Guardar y agregar otro') aparece un segundo botón de envío y el resultado trae `__otro: true` si se usó.
  */
 /** HTML de los campos de un formulario (el mismo en el cuadro modal y en las barras de registro rápido). */
-export const camposHTML = (campos) => campos.map((c) => (c.type === 'lista-monto' || c.type === 'buscar'
+export const camposHTML = (campos) => campos.map((c) => (c.type === 'lista-monto' || c.type === 'buscar' || c.type === 'reparto'
   ? `<div class="campo"><span>${esc(c.label)}</span>${controlHTML(c)}</div>`
   : `<label class="campo ${c.type === 'checkbox' ? 'chk' : ''}"><span>${esc(c.label)}</span>${controlHTML(c)}</label>`)).join('');
 
@@ -58,6 +59,11 @@ export function enlazarFormulario(form, campos, vistaPrevia = null) {
       if (c.type === 'lista-monto') {
         out[c.name] = [...form.querySelectorAll(`[data-lm="${c.name}"] .lm-fila`)].filter((f) => f.querySelector('[data-lm-chk]').checked)
           .map((f) => ({ id: Number(f.dataset.id), monto: valorDinero(f.querySelector('[data-lm-monto]').value) }));
+        continue;
+      }
+      if (c.type === 'reparto') {
+        out[c.name] = [...form.querySelectorAll(`[data-rp="${c.name}"] .rp-fila`)].map((f) => ({
+          cuenta_id: f.querySelector('select').value, monto: valorDinero(f.querySelector('input').value) }));
         continue;
       }
       const inp = form.elements[c.name];
@@ -158,6 +164,16 @@ export function enlazarFormulario(form, campos, vistaPrevia = null) {
   form.addEventListener('focusout', (e) => {
     if (e.target.matches?.('[data-fmt="money"]') && esExpresion(e.target.value) && aplicarDinero(e.target)) actualizarPrevia();
   });
+  form.addEventListener('click', (e) => {   // filas de «reparto»: agregar y quitar
+    const mas = e.target.closest?.('[data-rp-mas]'), menos = e.target.closest?.('[data-rp-menos]');
+    if (mas) {
+      const caja = mas.closest('.reparto'), filas = caja.querySelector('.rp-filas');
+      filas.appendChild(caja.querySelector('template').content.cloneNode(true));
+      filas.lastElementChild.querySelector('select').focus();
+    } else if (menos) menos.closest('.rp-fila').remove();
+    else return;
+    actualizarPrevia();
+  });
   form.addEventListener('click', (e) => {
     const btn = e.target.closest?.('.calc-btn');
     if (!btn) return;
@@ -196,7 +212,7 @@ export function enlazarFormulario(form, campos, vistaPrevia = null) {
   return { leer, preparar, actualizarPrevia };
 }
 
-export function formulario({ titulo, campos, textoOk = 'Guardar', extra = '', otro = '', vistaPrevia = null }) {
+export function formulario({ titulo, campos, textoOk = 'Guardar', extra = '', otro = '', vistaPrevia = null, validar = null }) {
   return new Promise((resolve) => {
     const dlg = el(`<dialog class="modal"><form method="dialog">
       <h3>${esc(titulo)}</h3>
@@ -216,6 +232,12 @@ export function formulario({ titulo, campos, textoOk = 'Guardar', extra = '', ot
       e.preventDefault();
       const r = preparar();
       if (!r.ok) return;
+      const falla = validar?.(r.out);   // mensaje de error: el cuadro sigue abierto con lo escrito
+      if (falla) {
+        const err = form.querySelector('.err');
+        err.textContent = falla; err.hidden = false;
+        return;
+      }
       r.out.__otro = e.submitter?.value === 'otro';
       cerrar(r.out);
     };
@@ -260,11 +282,16 @@ function controlHTML(c) {
         return `<div class="lm-fila" data-id="${it.id}" data-q="${esc(it.label.toLowerCase())}">
           <label class="lm-chk"><input type="checkbox" data-lm-chk ${on ? 'checked' : ''}><span>${esc(it.label)}</span></label>
           <input data-fmt="money" data-lm-monto inputmode="decimal" autocomplete="off" data-sug="${esc(it.sugerido ?? '')}" ${on ? '' : 'disabled'}
-            value="${esc(monto)}" placeholder="${esc(it.sugerido ? formatearEntrada(String(it.sugerido)) : '0')}"></div>`;
+            value="${esc(monto)}" placeholder="${esc(it.sugerido ? formatearEntrada(String(it.sugerido)) : c.sinMonto ?? '0')}"></div>`;
       }).join('');
-      return `<div class="lista-monto" data-lm="${esc(c.name)}"><input type="search" data-lm-buscar placeholder="🔍  Buscar concepto…" autocomplete="off">
-        <div class="lm-filas">${filas || '<p class="muted">No hay conceptos disponibles.</p>'}</div></div>`;
+      return `<div class="lista-monto" data-lm="${esc(c.name)}"><input type="search" data-lm-buscar placeholder="🔍  ${esc(c.buscar ?? 'Buscar concepto…')}" autocomplete="off">
+        <div class="lm-filas">${filas || '<p class="muted">No hay opciones disponibles.</p>'}</div></div>`;
     }
+    case 'reparto': return `<div class="reparto" data-rp="${esc(c.name)}"><div class="rp-filas"></div>
+      <template><div class="rp-fila"><select aria-label="Otra cuenta">${opciones(c.options, '', { vacio: 'Cuenta…' })}</select>
+        <input data-fmt="money" inputmode="decimal" autocomplete="off" placeholder="Valor" aria-label="Valor desde esa cuenta">
+        <button type="button" class="link danger" data-rp-menos aria-label="Quitar esta cuenta">✕</button></div></template>
+      <button type="button" class="link" data-rp-mas>${esc(c.agregarFila)}</button></div>`;
     case 'textarea': return `<textarea ${base} rows="3" placeholder="${esc(c.placeholder ?? '')}">${esc(c.value ?? '')}</textarea>`;
     case 'decimal': return `<input ${base} inputmode="decimal" autocomplete="off" value="${esc(c.value ?? '')}" placeholder="${esc(c.placeholder ?? '')}">`;
     case 'number': return `<input type="number" ${base} value="${esc(c.value ?? '')}" min="${c.min ?? ''}" max="${c.max ?? ''}">`;

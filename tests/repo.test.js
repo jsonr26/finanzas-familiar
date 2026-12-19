@@ -167,6 +167,42 @@ describe('repo', () => {
     expect(repo.tarjetas()[0].pendiente).toBe(1000);
   });
 
+  it('tarjeta: el pago se puede repartir entre varias cuentas y se deshace completo', () => {
+    const banco = repo.guardarCuenta({ nombre: 'Bancolombia' });
+    const nu = repo.guardarCuenta({ nombre: 'Nu' });
+    const t = repo.crearTarjeta({ nombre: 'Visa' });
+    const concepto = repo.tarjetas()[0].concepto_id;
+    repo.guardarCompra({ tarjeta_id: t, fecha: '2026-10-01', descripcion: 'Nevera', monto: 1_200_000, num_cuotas: 1 });
+    const ids = repo.cuotasPendientes(t).map((q) => q.id);
+    const pagar = (otras, cuenta_id = banco) => repo.pagarCuotas({ ids, fecha: '2026-10-15', concepto_id: concepto, cuenta_id, otras });
+
+    expect(() => pagar([{ cuenta_id: nu, monto: 1_200_000 }])).toThrow(/menos que el total/);
+    expect(() => pagar([{ cuenta_id: banco, monto: 100 }])).toThrow(/No repitas/);
+    expect(() => pagar([{ cuenta_id: nu, monto: 0 }])).toThrow(/mayor que cero/);
+    expect(() => pagar([{ cuenta_id: nu, monto: 100 }], null)).toThrow(/Elige la cuenta/);
+    expect(repo.movimientosMes(2026, 10)).toHaveLength(0);
+
+    const r = pagar([{ cuenta_id: nu, monto: 500_000 }]);
+    const movs = () => repo.movimientosMes(2026, 10);
+    expect(movs().map((m) => [m.cuenta, m.monto]).sort()).toEqual([['Bancolombia', 700_000], ['Nu', 500_000]]);
+    expect(movs().map((m) => m.nota).sort()).toEqual(['parte 1 de 2', 'parte 2 de 2']);
+    expect(repo.gastosMes(2026, 10).find((f) => f.id === concepto).ejecutado).toBe(1_200_000);
+    expect(repo.tarjetas()[0].pendiente).toBe(0);
+    const saldo = (id) => repo.saldosCuentas(2026, 10).cuentas.find((f) => f.id === id).calculado;
+    expect([saldo(banco), saldo(nu)]).toEqual([-700_000, -500_000]);
+
+    const otra = movs().find((m) => m.id !== r.movimiento);
+    expect(repo.partesDelPago(otra.id).map((p) => p.id)).toEqual([r.movimiento, otra.id]);
+    const editar = (cambios) => repo.guardarMovimiento({ ...otra, ...cambios });
+    expect(() => editar({ concepto_id: repo.guardarConcepto({ nombre: 'Luz', tipo: 'gasto_fijo' }) })).toThrow(/dividido/);
+    editar({ fecha: '2026-10-20' });
+    expect(movs().map((m) => m.fecha)).toEqual(['2026-10-20', '2026-10-20']);
+
+    repo.eliminarMovimiento(otra.id);
+    expect(movs()).toHaveLength(0);
+    expect(repo.cuotasPendientes(t)).toHaveLength(1);
+  });
+
   it('tarjeta: la fecha de corte se guarda, se cambia, se borra y se valida', () => {
     const t = repo.crearTarjeta({ nombre: 'Visa', fecha_corte: '2026-01-15' });
     expect(repo.tarjetas()[0].fecha_corte).toBe('2026-01-15');
@@ -1132,5 +1168,130 @@ describe('repo', () => {
       const base = { id, fecha: '2026-10-03', descripcion: 'Y', num_cuotas: 1, tasa_mensual: 0, monto: 100 };
       expect(() => repo.actualizarCompra({ ...base, cubre: [{ concepto_id: internet, monto: 100 }] })).not.toThrow();
     });
+  });
+});
+
+describe('abonos a tarjeta', () => {
+  let banco, nu, t, concepto;
+  beforeEach(async () => {
+    await openDatabase(null);
+    banco = repo.guardarCuenta({ nombre: 'Bancolombia' });
+    nu = repo.guardarCuenta({ nombre: 'Nu' });
+    t = repo.crearTarjeta({ nombre: 'Visa', fecha_pago: '2026-10-28' });
+    concepto = repo.tarjetas()[0].concepto_id;
+  });
+  const compra = (descripcion = 'Nevera', monto = 1_200_000, num_cuotas = 12, extra = {}) =>
+    repo.guardarCompra({ tarjeta_id: t, fecha: '2026-10-01', descripcion, monto, num_cuotas, primera: '2026-10-01', ...extra });
+  const pendientes = () => repo.cuotasPendientes(t).map((q) => q.valor);
+  const abonar = (monto, extra = {}) => repo.abonarTarjeta({ tarjeta_id: t, fecha: '2026-10-15', monto, cuenta_id: banco, pagarMes: false, ...extra });
+  /** Dos cuotas pagadas (octubre y noviembre): quedan 10 de 100.000 desde diciembre. */
+  const conDosPagadas = () => {
+    compra();
+    repo.pagarCuotas({ ids: repo.cuotasPendientes(t).slice(0, 2).map((q) => q.id), fecha: '2026-10-02', concepto_id: concepto, cuenta_id: banco });
+  };
+
+  it.each([
+    ['plazo', Array(6).fill(100_000), '2027-5'],
+    ['cuota', Array(10).fill(60_000), '2027-9'],
+    ['adelantar', Array(6).fill(100_000), '2027-9'],
+    ['proxima', Array(6).fill(100_000), '2027-9'],
+  ])('efecto %s: rehace las pendientes y se deshace', (efecto, valores, ultima) => {
+    conDosPagadas();
+    const antes = repo.cuotasPendientes(t);
+    const { movimiento } = abonar(400_000, { efecto });
+    expect(pendientes()).toEqual(valores);
+    const q = repo.cuotasPendientes(t).at(-1);
+    expect(`${q.anio}-${q.mes}`).toBe(ultima);
+    expect(repo.tarjetas()[0].pendiente).toBe(600_000);
+    repo.eliminarMovimiento(movimiento);
+    expect(repo.cuotasPendientes(t)).toEqual(antes);
+    expect(repo.abonosTarjeta(t)).toHaveLength(0);
+  });
+
+  it('paga primero las cuotas del mes, el resto va a la compra elegida, desde dos cuentas', () => {
+    compra('Nevera'); compra('TV', 600_000, 6);
+    const tv = repo.comprasConPendientes(t).find((c) => c.descripcion === 'TV').id;
+    const { movimiento } = abonar(500_000, { pagarMes: true, destino: [{ compra_id: tv, monto: 0 }], otras: [{ cuenta_id: nu, monto: 200_000 }] });
+    expect(repo.movimientosMes(2026, 10).map((m) => m.monto).sort()).toEqual([200_000, 300_000]);
+    const debe = (d) => repo.comprasConPendientes(t).find((c) => c.descripcion === d).pendientes.reduce((s, q) => s + q.capital, 0);
+    expect([debe('Nevera'), debe('TV')]).toEqual([1_100_000, 200_000]);
+    repo.eliminarMovimiento(movimiento);
+    expect([debe('Nevera'), debe('TV')]).toEqual([1_200_000, 600_000]);
+    expect(repo.movimientosMes(2026, 10)).toHaveLength(0);
+  });
+
+  it('sin elegir compra reparte primero a la de tasa más alta; los cargos no bajan la deuda', () => {
+    compra('Sin interés'); compra('Cara', 500_000, 5, { tasa_mensual: 0.02 });
+    abonar(150_000, { cargos: 50_000 });
+    const debe = Object.fromEntries(repo.comprasConPendientes(t).map((c) => [c.descripcion, c.pendientes.reduce((s, q) => s + q.capital, 0)]));
+    expect(debe).toEqual({ 'Sin interés': 1_200_000, Cara: 400_000 });
+  });
+
+  it('rechaza lo que no se puede aplicar sin dejar nada a medias', () => {
+    compra();
+    expect(() => abonar(1_300_000)).toThrow(/pasa de lo que se debe/);
+    expect(() => abonar(50_000, { pagarMes: true })).toThrow(/No alcanza/);
+    expect(() => abonar(100_000, { cuenta_id: banco, otras: [{ cuenta_id: banco, monto: 10 }] })).toThrow(/No repitas/);
+    expect(repo.movimientosMes(2026, 10)).toHaveLength(0);
+    expect(pendientes()).toHaveLength(12);
+  });
+
+  it('abonar todo deja la compra saldada; lo posterior impide deshacer en desorden', () => {
+    const id = compra();
+    const a = abonar(400_000);
+    const b = abonar(800_000);
+    expect(pendientes()).toEqual([]);
+    expect(repo.comprasTarjeta(t)[0]).toMatchObject({ n: 0, abonado: 1_200_000 });
+    expect(() => repo.eliminarCompra(id)).toThrow(/abonos/);
+    expect(() => repo.eliminarMovimiento(a.movimiento)).toThrow(/posteriores/);
+    repo.deshacerAbono(b.id);
+    repo.deshacerAbono(a.id);
+    expect(pendientes()).toHaveLength(12);
+  });
+
+  it('un pago posterior de cuotas bloquea deshacer hasta quitarlo', () => {
+    compra();
+    const a = abonar(400_000);
+    const p = repo.pagarCuotas({ ids: [repo.cuotasPendientes(t)[0].id], fecha: '2026-10-16', concepto_id: concepto });
+    expect(() => repo.deshacerAbono(a.id)).toThrow(/cambiaron después/);
+    repo.eliminarMovimiento(p.movimiento);
+    repo.deshacerAbono(a.id);
+    expect(pendientes()).toHaveLength(12);
+  });
+
+  it('editar una compra abonada respeta lo abonado', () => {
+    const id = compra();
+    abonar(400_000);
+    repo.actualizarCompra({ id, fecha: '2026-10-01', descripcion: 'Nevera', monto: 1_200_000, num_cuotas: 4, primera: '2026-10-01' });
+    expect(pendientes()).toEqual(Array(4).fill(200_000));
+  });
+
+  it('ajustar al extracto enlaza un movimiento ya registrado sin duplicarlo', () => {
+    const id = compra();
+    const mov = repo.guardarMovimiento({ fecha: '2026-10-10', concepto_id: concepto, cuenta_id: banco, monto: 300_000 });
+    expect(repo.movimientosEnlazables(t).map((m) => m.id)).toEqual([mov]);
+    const a = repo.ajustarCompra({ compra_id: id, fecha: '2026-10-15', capital: 850_000, num_cuotas: 10, movimiento_id: mov });
+    expect(repo.tarjetas()[0].pendiente).toBe(850_000);
+    expect(pendientes()).toEqual(Array(10).fill(85_000));
+    repo.deshacerAbono(a);
+    expect(pendientes()).toEqual(Array(12).fill(100_000));
+    expect(repo.movimientosMes(2026, 10)).toHaveLength(1);
+  });
+
+  it('un abono no saca la tarjeta de «Por pagar» mientras falte la cuota del mes', () => {
+    compra();
+    abonar(200_000);
+    const porPagar = () => pendientesDePago(repo.gastosMes(2026, 10), 2026, 10, '2026-10-16').filter((f) => f.id === concepto);
+    expect(porPagar()).toMatchObject([{ monto_pago: 100_000 }]);
+    repo.pagarCuotas({ ids: [repo.cuotasPendientes(t)[0].id], fecha: '2026-10-16', concepto_id: concepto });
+    expect(porPagar()).toEqual([]);
+  });
+
+  it('el abono cuenta como ejecutado del concepto cubierto', () => {
+    const mercado = repo.guardarConcepto({ nombre: 'Mercado', tipo: 'gasto_fijo', monto_estimado: 500_000 });
+    compra('Mercado grande', 1_200_000, 12, { cubre: [{ concepto_id: mercado, monto: 600_000 }] });
+    abonar(400_000);
+    const ejecutado = (id) => repo.gastosMes(2026, 10).find((f) => f.id === id).ejecutado;
+    expect([ejecutado(mercado), ejecutado(concepto)]).toEqual([200_000, 200_000]);
   });
 });

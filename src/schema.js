@@ -278,4 +278,32 @@ export const MIGRATIONS = [
   `
   ALTER TABLE abonos_prestamo ADD COLUMN interes REAL NOT NULL DEFAULT 0;
   `,
+  // v22: un pago de tarjeta repartido entre varias cuentas son varios movimientos con el mismo `pago_id` (el id del principal)
+  `
+  ALTER TABLE movimientos ADD COLUMN pago_id INTEGER;
+  CREATE INDEX ix_movimientos_pago ON movimientos(pago_id);
+  `,
+  // v23: abonos a tarjeta y ajustes al extracto. `antes`/`despues` guardan las cuotas (JSON) para poder deshacer;
+  // `capital` por compra es lo que bajó la deuda sin pasar por una cuota pagada.
+  `
+  CREATE TABLE abonos_tarjeta (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tarjeta_id INTEGER NOT NULL REFERENCES tarjetas(id),
+    movimiento_id INTEGER REFERENCES movimientos(id),
+    fecha TEXT NOT NULL,
+    tipo TEXT NOT NULL CHECK (tipo IN ('abono', 'ajuste')),
+    efecto TEXT,
+    monto REAL NOT NULL DEFAULT 0,
+    cargos REAL NOT NULL DEFAULT 0,
+    enlazado INTEGER NOT NULL DEFAULT 0,        -- 1: el movimiento ya existía y no se borra al deshacer
+    antes TEXT NOT NULL,
+    despues TEXT NOT NULL
+  );
+  CREATE TABLE abonos_tarjeta_compras (
+    abono_id INTEGER NOT NULL REFERENCES abonos_tarjeta(id) ON DELETE CASCADE,
+    compra_id INTEGER NOT NULL REFERENCES compras_tarjeta(id),
+    capital REAL NOT NULL DEFAULT 0
+  );
+  CREATE INDEX ix_abonos_tarjeta_mov ON abonos_tarjeta(movimiento_id);
+  `,
 ];

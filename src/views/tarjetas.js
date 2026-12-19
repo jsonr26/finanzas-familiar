@@ -1,5 +1,5 @@
 import * as repo from '../repo.js';
-import { cop, parseMonto, hoyISO, MESES, claveMes, calendarioCuotas, primeraCuotaPorCorte, mensualAEa, vencimientoEnMes } from '../calc.js';
+import { cop, parseMonto, hoyISO, MESES, claveMes, calendarioCuotas, primeraCuotaPorCorte, mensualAEa, vencimientoEnMes, repartirPago, planearAbono, EFECTOS_ABONO } from '../calc.js';
 import { esc, el, formulario, confirmar, alerta, intentar } from '../ui.js';
 import { periodo } from '../periodo.js';
 import { PALETA, NOMBRE_COLOR } from '../colores.js';
@@ -9,6 +9,7 @@ import { crearXLSX } from '../excel.js';
 const seleccion = new Set();
 const verPagadas = new Set(); // tarjetas con el historial de pagos desplegado
 const verCompras = new Set(); // tarjetas con la lista de compras desplegada
+const verAbonos = new Set();  // tarjetas con los abonos y ajustes desplegados
 const ORDENES = [['registro', 'Últimas registradas'], ['fecha', 'Fecha de compra']];
 let ordenCompras = 'registro'; // orden de la lista de compras mientras la app esté abierta
 let abierta = null;           // id de la tarjeta cuyo detalle se está viendo (null = lista de tarjetas)
@@ -23,6 +24,110 @@ const camposDibujo = (t = {}) => [
 const leerDibujo = (v) => ({ fecha_corte: v.fecha_corte, ultimos4: v.ultimos4, cupo: v.cupo.trim() ? parseMonto(v.cupo) : null, color: v.color });
 
 const cuentasOpc = () => repo.cuentas().map((c) => [c.id, c.nombre]);
+/** Campo para sacar parte del pago de otras cuentas; la de «Sale de la cuenta» pone el resto. */
+const campoOtras = () => ({ name: 'otras', label: '', type: 'reparto', options: cuentasOpc(), agregarFila: '+ Pagar una parte desde otra cuenta' });
+/** Partes del pago según el formulario: [{cuenta_id, monto}] numéricas y el error, si lo hay. */
+const reparto = (v, total) => repartirPago(total, v.cuenta_id ? Number(v.cuenta_id) : null,
+  (v.otras ?? []).map((o) => ({ cuenta_id: o.cuenta_id ? Number(o.cuenta_id) : null, monto: o.monto ? parseMonto(o.monto) : 0 })));
+const otrasDe = (v, total) => reparto(v, total).partes.slice(1);
+/** «Total · cuenta: valor · …» cuando el pago va dividido ('' si sale de una sola cuenta). */
+const resumenReparto = (v, total) => {
+  const { partes } = reparto(v, total);
+  if (partes.length < 2) return '';
+  const nombres = new Map(repo.cuentas().map((c) => [c.id, c.nombre]));
+  return `<p>Total ${cop(total)} · ${partes.map((p) => `${esc(nombres.get(p.cuenta_id) ?? 'Sin elegir')}: <b>${cop(p.monto)}</b>`).join(' · ')}</p>`;
+};
+
+const mesCorto = (anio, mes) => `${MESES[mes - 1].slice(0, 3).toLowerCase()} ${anio}`;
+const deudaDe = (cuotas) => cuotas.reduce((s, q) => s + q.capital, 0);
+/** «deuda · próxima cuota · en cuántas · hasta cuándo» de una lista de cuotas pendientes. */
+const resumenCuotas = (cuotas) => (cuotas.length
+  ? `${cop(deudaDe(cuotas))} en ${cuotas.length} cuota${cuotas.length === 1 ? '' : 's'} · próxima ${cop(cuotas[0].valor)} (${mesCorto(cuotas[0].anio, cuotas[0].mes)}) · termina ${mesCorto(cuotas.at(-1).anio, cuotas.at(-1).mes)}`
+  : 'Saldada ✓');
+const antesDespues = (nombre, antes, despues, extra = '') => `<p style="margin:8px 0 0"><b>${esc(nombre)}</b>${extra}<br>
+  <span class="muted">Antes: ${resumenCuotas(antes)}</span><br>Queda: ${resumenCuotas(despues)}</p>`;
+
+async function abonar(t, rerender) {
+  const compras = repo.comprasConPendientes(t.id);
+  if (!compras.length) return alerta('Esta tarjeta no tiene saldo pendiente.');
+  const numero = (x) => (x ? parseMonto(x) : 0);
+  const datos = (v) => ({
+    fecha: v.fecha, monto: numero(v.monto), cargos: numero(v.cargos), pagarMes: v.pagarMes, efecto: v.efecto,
+    destino: (v.destino ?? []).map((d) => ({ compra_id: d.id, monto: numero(d.monto) })),
+  });
+  const plan = (v) => planearAbono({ compras, ...datos(v) });
+  const v = await formulario({
+    titulo: `Abonar a ${t.nombre}`,
+    textoOk: 'Registrar abono',
+    campos: [
+      { name: 'monto', label: 'Valor del abono', type: 'money', required: true },
+      { name: 'fecha', label: 'Fecha', type: 'date', value: hoyISO(), required: true },
+      { name: 'cuenta_id', label: 'Sale de la cuenta', type: 'select', options: cuentasOpc(), vacio: '—', value: t.cuenta_id },
+      campoOtras(),
+      { name: 'pagarMes', label: 'Primero pagar las cuotas del mes y las vencidas', type: 'checkbox', value: true },
+      { name: 'efecto', label: 'Con lo que sobre, el banco va a', type: 'select', options: EFECTOS_ABONO },
+      { name: 'destino', label: 'Compras que reciben el sobrante (sin marcar, se reparte solo)', type: 'lista-monto', buscar: 'Buscar compra…', sinMonto: 'el resto',
+        items: compras.map((c) => ({ id: c.id, label: `${c.descripcion} · debe ${cop(deudaDe(c.pendientes))}` })) },
+      { name: 'cargos', label: 'Intereses o cargos incluidos en el abono (no bajan la deuda)', type: 'money' },
+      { name: 'nota', label: 'Nota', type: 'text', value: `Abono ${t.nombre}` },
+    ],
+    validar: (x) => plan(x).error || reparto(x, numero(x.monto)).error,
+    vistaPrevia: (x) => {
+      const d = datos(x);
+      if (!(d.monto > 0) || !d.fecha) return '';
+      const p = plan(x);
+      if (p.error) return `<p class="err">${esc(p.error)}</p>`;
+      return `${d.pagarMes && p.delMes ? `<p style="margin:0">Cuotas del mes y vencidas: <b>${cop(p.delMes)}</b></p>` : ''}${p.porCompra.map((pc) => {
+        const c = compras.find((y) => y.id === pc.compra_id);
+        const quedan = pc.despues.filter((q) => !pc.pagar.includes(q.id));
+        return antesDespues(c.descripcion, c.pendientes, quedan, pc.pagar.length ? ` <span class="muted">· ${pc.pagar.length} cuota${pc.pagar.length === 1 ? '' : 's'} pagada${pc.pagar.length === 1 ? '' : 's'}</span>` : '');
+      }).join('')}${resumenReparto(x, d.monto)}`;
+    },
+  });
+  if (!v) return;
+  await intentar(() => {
+    repo.abonarTarjeta({ tarjeta_id: t.id, ...datos(v), cuenta_id: v.cuenta_id ? Number(v.cuenta_id) : null, otras: otrasDe(v, numero(v.monto)), nota: v.nota });
+    periodo.anio = Number(v.fecha.slice(0, 4)); periodo.mes = Number(v.fecha.slice(5, 7));
+    rerender();
+  });
+}
+
+/** Deja una compra como la muestra el extracto del banco (saldo y cuotas que faltan), sin crear movimientos. */
+async function ajustar(t, rerender) {
+  const compras = repo.comprasConPendientes(t.id);
+  if (!compras.length) return alerta('Esta tarjeta no tiene saldo pendiente.');
+  const enlazables = repo.movimientosEnlazables(t.id);
+  const datos = (v) => ({
+    compra_id: Number(v.compra_id), fecha: v.fecha, capital: v.capital === '' ? NaN : parseMonto(v.capital),
+    num_cuotas: Number(v.num_cuotas), primera: v.primera ? v.primera.slice(0, 7) : null, movimiento_id: v.movimiento_id ? Number(v.movimiento_id) : null,
+  });
+  const falta = (d) => (!(d.capital >= 0) ? 'Indica cuánto falta por pagar (0 si quedó saldada).'
+    : d.capital > 0 && !(d.num_cuotas >= 1 && d.num_cuotas <= 120) ? 'Indica en cuántas cuotas (1 a 120).' : null);
+  const v = await formulario({
+    titulo: `Ajustar al extracto · ${t.nombre}`,
+    textoOk: 'Aplicar ajuste',
+    campos: [
+      { name: 'compra_id', label: 'Compra', type: 'select', options: compras.map((c) => [c.id, `${c.descripcion} · debe ${cop(deudaDe(c.pendientes))}`]) },
+      { name: 'capital', label: 'Capital que falta según el extracto', type: 'money', required: true },
+      { name: 'num_cuotas', label: 'En cuántas cuotas', type: 'number', min: 0, max: 120 },
+      { name: 'primera', label: 'Fecha de la próxima cuota (vacío: no cambia)', type: 'date' },
+      { name: 'movimiento_id', label: '¿Ya registraste el pago de este abono?', type: 'select', vacio: 'No hay movimiento',
+        options: enlazables.map((m) => [m.id, `${m.fecha} · ${cop(m.monto)}${m.cuenta ? ` · ${m.cuenta}` : ''}`]) },
+      { name: 'fecha', label: 'Fecha del ajuste', type: 'date', value: hoyISO(), required: true },
+    ],
+    validar: (x) => falta(datos(x)),
+    vistaPrevia: (x) => {
+      const d = datos(x), c = compras.find((y) => y.id === d.compra_id);
+      if (falta(d)) return `<p style="margin:0" class="muted">Hoy: ${resumenCuotas(c.pendientes)}</p>`;
+      const [anio, mes] = d.primera ? d.primera.split('-').map(Number) : [c.pendientes[0].anio, c.pendientes[0].mes];
+      return antesDespues(c.descripcion, c.pendientes, d.capital > 0 ? calendarioCuotas({ monto: d.capital, cuotas: d.num_cuotas, tasaMensual: c.tasa_mensual, anio, mes }) : []);
+    },
+    extra: '<p class="muted">Solo cambia las cuotas pendientes; no descuenta plata de ninguna cuenta. Si el abono aún no está registrado, usa «Abonar».</p>',
+  });
+  if (!v) return;
+  await intentar(() => { repo.ajustarCompra(datos(v)); rerender(); });
+}
+
 /** Conceptos que una compra puede cubrir (más los que ya cubre, aunque ya no estén disponibles), con su monto estimado como sugerencia. */
 const conceptosItems = (actuales = []) => {
   const lista = repo.conceptosCubribles().map((c) => ({ id: c.id, label: c.grupo ? `${c.grupo} · ${c.nombre}` : c.nombre, sugerido: c.monto_estimado || '' }));
@@ -220,13 +325,16 @@ async function pagar(t, pendientes, rerender) {
     campos: [
       { name: 'fecha', label: 'Fecha del pago', type: 'date', value: hoyISO(), required: true },
       { name: 'cuenta_id', label: 'Sale de la cuenta', type: 'select', options: cuentasOpc(), vacio: '—', value: t.cuenta_id },
+      campoOtras(),
       { name: 'nota', label: 'Nota', type: 'text', value: `${t.nombre}: ${ids.length} ítem${ids.length === 1 ? '' : 's'}` },
     ],
-    extra: `<p>Se registrará <b>un movimiento de ${cop(total)}</b> en «${esc(t.concepto)}» y esas ${ids.length} cuota${ids.length === 1 ? '' : 's'} quedarán pagadas.</p>`,
+    vistaPrevia: (x) => resumenReparto(x, total),
+    validar: (x) => reparto(x, total).error,
+    extra: `<p>Se registrarán <b>${cop(total)}</b> en «${esc(t.concepto)}» (un movimiento por cuenta) y esas ${ids.length} cuota${ids.length === 1 ? '' : 's'} quedarán pagadas.</p>`,
   });
   if (!v) return;
   await intentar(() => {
-    const r = repo.pagarCuotas({ ids, fecha: v.fecha, concepto_id: t.concepto_id, cuenta_id: v.cuenta_id ? Number(v.cuenta_id) : null, nota: v.nota });
+    const r = repo.pagarCuotas({ ids, fecha: v.fecha, concepto_id: t.concepto_id, cuenta_id: v.cuenta_id ? Number(v.cuenta_id) : null, nota: v.nota, otras: otrasDe(v, total) });
     ids.forEach((id) => seleccion.delete(id));
     periodo.anio = Number(v.fecha.slice(0, 4)); periodo.mes = Number(v.fecha.slice(5, 7));
     rerender();
@@ -245,6 +353,7 @@ export async function pagarMesTarjeta(t, anio, mes, rerender) {
   const vencidas = pendientes.filter((q) => claveMes(q.anio, q.mes) < clave);
   if (!delMes.length && !vencidas.length) return alerta(`«${t.nombre}» no tiene cuotas por pagar hasta ${MESES[mes - 1]} ${anio}. Si pagas otra cosa, hazlo desde Tarjetas.`);
   const elegidas = (v) => (vencidas.length && v.incluir === false ? delMes : [...vencidas, ...delMes]);
+  const suma = (lista) => lista.reduce((s, q) => s + q.valor, 0);
   const v = await formulario({
     titulo: `Pagar ${t.nombre} · ${MESES[mes - 1]} ${anio}`,
     textoOk: 'Registrar pago',
@@ -252,19 +361,21 @@ export async function pagarMesTarjeta(t, anio, mes, rerender) {
       { name: 'fecha', label: 'Fecha del pago', type: 'date', value: hoyISO(), required: true },
       ...(vencidas.length ? [{ name: 'incluir', label: `Incluir ${vencidas.length} cuota${vencidas.length === 1 ? '' : 's'} vencida${vencidas.length === 1 ? '' : 's'} de meses anteriores`, type: 'checkbox', value: true }] : []),
       { name: 'cuenta_id', label: 'Sale de la cuenta', type: 'select', options: cuentasOpc(), vacio: '—', value: t.cuenta_id },
+      campoOtras(),
     ],
+    validar: (x) => reparto(x, suma(elegidas(x))).error,
     vistaPrevia: (x) => {
       const lista = elegidas(x);
       if (!lista.length) return '<p class="muted">No hay cuotas seleccionadas.</p>';
       return `<dl>${lista.map((q) => `<dt>${esc(q.descripcion)} · cuota ${q.numero}/${q.num_cuotas} <span class="muted">(${MESES[q.mes - 1]} ${q.anio})</span></dt><dd>${cop(q.valor)}</dd>`).join('')}
-        <dt><b>Total</b> · un movimiento en «${esc(t.nombre)}»</dt><dd><b>${cop(lista.reduce((s, q) => s + q.valor, 0))}</b></dd></dl>`;
+        <dt><b>Total</b> · en «${esc(t.nombre)}»</dt><dd><b>${cop(suma(lista))}</b></dd></dl>${resumenReparto(x, suma(lista))}`;
     },
   });
   if (!v) return;
   const lista = elegidas(v);
   await intentar(() => {
     repo.pagarCuotas({ ids: lista.map((q) => q.id), fecha: v.fecha, concepto_id: t.concepto_id, cuenta_id: v.cuenta_id ? Number(v.cuenta_id) : null,
-      nota: `${t.nombre}: ${lista.length} ítem${lista.length === 1 ? '' : 's'}` });
+      nota: `${t.nombre}: ${lista.length} ítem${lista.length === 1 ? '' : 's'}`, otras: otrasDe(v, suma(lista)) });
     lista.forEach((q) => seleccion.delete(q.id));
     rerender();
   });
@@ -318,6 +429,7 @@ export default {
       const delMes = delMesDe(t), pct = pctCupo(t);
       const compras = repo.comprasTarjeta(t.id, ordenCompras);
       const cubrePorCompra = new Map(compras.map((c) => [c.id, c.cubre]));
+      const abonos = repo.abonosTarjeta(t.id);
       return `<section class="card tarjeta" data-t="${t.id}">
         <div class="tj-detalle">${dibujo(t, true)}
           <div class="kpis kpis-chicos">
@@ -326,6 +438,8 @@ export default {
             ${pct !== null ? `<div class="kpi"><small>Cupo usado · ${pct} %</small><b>${cop(Math.max(0, t.cupo - t.pendiente))}</b> <span class="muted">disponible de ${cop(t.cupo)}</span></div>` : ''}
           </div>
           <div class="tj-botones"><button class="secondary" data-edit data-compra="${t.id}">+ Compra</button>
+            <button class="secondary" data-edit data-abonar="${t.id}">💸 Abonar</button>
+            <button class="link" data-edit data-ajustar="${t.id}">Ajustar al extracto</button>
             <button class="link" data-edit data-tarjeta="${t.id}">Editar tarjeta</button>
             <button class="link" data-excel="${t.id}">⬇ Descargar Excel</button></div></div>
         ${t.pendientes.length ? `<div class="fila"><button class="link" data-hasta="${t.id}">Seleccionar lo vencido hasta ${MESES[mes - 1].toLowerCase()}</button>
@@ -341,8 +455,13 @@ export default {
           <table><thead><tr><th>Fecha de compra</th><th>Compra</th><th class="num">Valor</th><th>Cuotas</th><th></th></tr></thead><tbody>${compras.map((c) => `<tr>
           <td>${esc(c.fecha)}</td><td>${esc(c.descripcion)}${etiquetaCubre(c.cubre)}</td>
           <td class="num">${cop(c.monto)}${c.tasa_mensual ? ` <span class="muted">· ${(c.tasa_mensual * 100).toFixed(2).replace(/\.?0+$/, '')} % mes</span>` : ''}</td>
-          <td>${c.pagadas}/${c.n} cuotas pagadas</td>
-          <td class="num" data-edit><button class="link" data-editar-compra="${c.id}">Editar</button>${c.pagadas ? '' : `<button class="link danger" data-quitar="${c.id}">Quitar</button>`}</td></tr>`).join('')}</tbody></table></details>` : ''}
+          <td>${c.n > c.pagadas ? `${c.pagadas}/${c.n} cuotas pagadas` : 'Pagada ✓'}${c.abonado > 0 ? ` <span class="muted">· abonado ${cop(c.abonado)}</span>` : ''}</td>
+          <td class="num" data-edit><button class="link" data-editar-compra="${c.id}">Editar</button>${c.pagadas || c.con_abonos ? '' : `<button class="link danger" data-quitar="${c.id}">Quitar</button>`}</td></tr>`).join('')}</tbody></table></details>` : ''}
+        ${abonos.length ? `<details data-abonos="${t.id}" ${verAbonos.has(t.id) ? 'open' : ''}><summary>Abonos y ajustes (${abonos.length})</summary>
+          <table><tbody>${abonos.map((a) => `<tr><td>${esc(a.fecha)}</td>
+            <td>${a.tipo === 'ajuste' ? 'Ajuste al extracto' : `Abono · ${esc((EFECTOS_ABONO.find(([k]) => k === a.efecto)?.[1] ?? '').split(' (')[0].toLowerCase())}`} <span class="muted">· ${esc(a.compras ?? '')}</span></td>
+            <td class="num">${a.monto ? cop(a.monto) : '—'}</td>
+            <td class="num" data-edit><button class="link danger" data-deshacer="${a.id}">Deshacer</button></td></tr>`).join('')}</tbody></table></details>` : ''}
         <details data-pag="${t.id}" ${verPagadas.has(t.id) ? 'open' : ''}><summary>Pagos realizados</summary><div data-pagadas="${t.id}"></div></details>
       </section>`;
     };
@@ -373,6 +492,14 @@ export default {
     for (const t of detalle ? [detalle] : []) {
       node.querySelector(`[data-compra="${t.id}"]`).onclick = () => nuevaCompra(t.id, rerender);
       node.querySelector(`[data-tarjeta="${t.id}"]`).onclick = () => editarTarjeta(t, rerender);
+      node.querySelector(`[data-abonar="${t.id}"]`).onclick = () => abonar(t, rerender);
+      node.querySelector(`[data-ajustar="${t.id}"]`).onclick = () => ajustar(t, rerender);
+      const la = node.querySelector(`[data-abonos="${t.id}"]`);
+      if (la) la.ontoggle = () => { if (la.open) verAbonos.add(t.id); else verAbonos.delete(t.id); };
+      node.querySelectorAll(`[data-t="${t.id}"] button[data-deshacer]`).forEach((b) => (b.onclick = async () => {
+        const texto = '¿Deshacer? Las cuotas vuelven a como estaban; si el abono creó el movimiento, también se quita.';
+        if (await confirmar(texto, 'Deshacer')) intentar(() => { repo.deshacerAbono(Number(b.dataset.deshacer)); rerender(); });
+      }));
       node.querySelector(`[data-excel="${t.id}"]`).onclick = () => descargarExcel(t);
       const comprasDe = repo.comprasTarjeta(t.id);
       node.querySelectorAll(`[data-t="${t.id}"] button[data-editar-compra]`).forEach((b) => (b.onclick = () => editarCompra(comprasDe.find((c) => c.id === Number(b.dataset.editarCompra)), rerender)));

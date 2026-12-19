@@ -182,6 +182,11 @@ textarea { resize:vertical; min-height:70px; }
 .lm-chk input { width:18px; height:18px; accent-color:var(--brand); }
 .lm-fila input[data-lm-monto] { padding:6px 10px; font-size:14px; text-align:right; }
 .lm-fila input[data-lm-monto]:disabled { opacity:.35; }
+.reparto { display:flex; flex-direction:column; align-items:flex-start; gap:8px; margin-bottom:14px; }
+.rp-filas { display:flex; flex-direction:column; gap:8px; align-self:stretch; }
+.rp-filas:empty { display:none; }
+.rp-fila { display:grid; grid-template-columns:1fr 130px auto; gap:10px; align-items:center; }
+.rp-fila input { text-align:right; }
 
 /* Campo con buscador (ui.js, type: 'buscar') */
 .buscar { display:flex; flex-direction:column; gap:6px; }

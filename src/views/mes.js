@@ -60,18 +60,23 @@ export async function editarMovimiento(x, rerender) {
   const hoy = new Date();
   const enMesActual = hoy.getMonth() + 1 === periodo.mes && hoy.getFullYear() === periodo.anio;
   const porDefecto = enMesActual ? hoyISO() : `${periodo.anio}-${pad2(periodo.mes)}-${pad2(Math.min(hoy.getDate(), 28))}`;
+  // las partes de un pago dividido comparten concepto y fecha; un abono a tarjeta tampoco cambia de concepto
+  const dividido = x.id ? repo.partesDelPago(x.id).length > 0 : false;
+  const abono = x.id ? repo.abonoDeMovimiento(x.id) : null;
   const v = await formulario({
     titulo: x.id ? 'Editar movimiento' : 'Nuevo movimiento',
     otro: x.id ? '' : 'Guardar y agregar otro',
     campos: [
       { name: 'fecha', label: 'Fecha', type: 'date', value: x.fecha ?? porDefecto, required: true },
-      { name: 'concepto_id', label: 'Concepto', type: 'buscar', required: true, options: conceptos.map((c) => [c.id, c.grupo ? `${c.grupo} · ${c.nombre}` : c.nombre]), value: x.concepto_id },
+      { name: 'concepto_id', label: 'Concepto', type: 'buscar', required: true, options: conceptos.filter((c) => !(dividido || abono) || c.id === x.concepto_id).map((c) => [c.id, c.grupo ? `${c.grupo} · ${c.nombre}` : c.nombre]), value: x.concepto_id },
       { name: 'monto', label: 'Monto', type: 'money', value: x.monto, required: true },
       { name: 'persona_id', label: 'Pagó', type: 'select', options: nombresPersonas(), vacio: '—', value: x.persona_id },
       { name: 'cuenta_id', label: 'Sale de la cuenta', type: 'select', options: nombresCuentas(), vacio: '—', value: x.cuenta_id ?? (x.id ? null : ultimaCuenta) },
       { name: 'nota', label: 'Nota', type: 'text', value: x.nota },
     ],
     vistaPrevia: (c) => (bloqueaTarjeta(x, c.concepto_id) ? `<p class="err">💳 ${AVISO_TARJETA}</p>` : ''),
+    extra: `${dividido ? '<p class="muted">Es parte de un pago dividido entre cuentas: el concepto no cambia, la fecha se cambia en todas las partes y al quitarlo se quitan todas.</p>' : ''}${
+      abono ? '<p class="muted">Es un abono a la tarjeta: el concepto no cambia y al quitarlo las cuotas vuelven a como estaban. Cambiar el monto aquí no recalcula las cuotas.</p>' : ''}`,
   });
   if (!v) return;
   if (bloqueaTarjeta(x, v.concepto_id)) return alerta(AVISO_TARJETA);
@@ -86,6 +91,14 @@ export async function editarMovimiento(x, rerender) {
   // «Guardar y agregar otro»: se reabre el formulario conservando fecha y quién pagó.
   if (guardado && v.__otro) editarMovimiento({ fecha: v.fecha, persona_id: v.persona_id ? Number(v.persona_id) : null }, rerender);
 }
+
+/** Texto para confirmar el borrado de un movimiento: si es parte de un pago dividido, avisa que se van todas. */
+const avisoQuitar = (id, texto) => {
+  const partes = repo.partesDelPago(id);
+  const abono = repo.abonoDeMovimiento(id) ? ' Es un abono a la tarjeta: las cuotas volverán a como estaban.' : '';
+  if (!partes.length) return texto + abono;
+  return `Es parte de un pago dividido. Se quitarán las ${partes.length} partes (${partes.map((p) => `${p.cuenta ?? 'sin cuenta'} ${cop(p.monto)}`).join(', ')}) y las cuotas volverán a quedar pendientes.${abono}`;
+};
 
 const barraPresupuesto = (previsto, ejecutado) => {
   const estado = estadoPresupuesto(previsto, ejecutado);
@@ -316,7 +329,8 @@ export default {
     node.querySelector('#ult-editar')?.addEventListener('click', () => (ult.tipo === 'movimiento'
       ? editarMovimiento(movs.find((m) => m.id === ult.id), rerender) : editarIngreso(ingresos.find((i) => i.id === ult.id), rerender)));
     node.querySelector('#ult-deshacer')?.addEventListener('click', async () => {
-      if (await confirmar(`¿Quitar el último registro (${ult.concepto})?`, 'Quitar')) intentar(() => { (ult.tipo === 'movimiento' ? repo.eliminarMovimiento : repo.eliminarIngreso)(ult.id); rerender(); });
+      const texto = `¿Quitar el último registro (${ult.concepto})?`;
+      if (await confirmar(ult.tipo === 'movimiento' ? avisoQuitar(ult.id, texto) : texto, 'Quitar')) intentar(() => { (ult.tipo === 'movimiento' ? repo.eliminarMovimiento : repo.eliminarIngreso)(ult.id); rerender(); });
     });
 
     // Barra de registro rápido
@@ -382,10 +396,10 @@ export default {
     const acciones = (attr, lista, editar, borrar, texto) => node.querySelectorAll(`button[${attr}]`).forEach((b) => (b.onclick = async () => {
       const id = Number(b.dataset.id);
       if (b.getAttribute(attr) === 'editar') return editar(lista.find((x) => x.id === id), rerender);
-      if (await confirmar(texto, 'Quitar')) intentar(() => { borrar(id); rerender(); });
+      if (await confirmar(typeof texto === 'function' ? texto(id) : texto, 'Quitar')) intentar(() => { borrar(id); rerender(); });
     }));
     acciones('data-ing', ingresos, editarIngreso, repo.eliminarIngreso, '¿Quitar esta línea de ingresos?');
-    acciones('data-mov', movs, editarMovimiento, repo.eliminarMovimiento, '¿Quitar este movimiento?');
+    acciones('data-mov', movs, editarMovimiento, repo.eliminarMovimiento, (id) => avisoQuitar(id, '¿Quitar este movimiento?'));
     main.replaceChildren(node);
   },
 };

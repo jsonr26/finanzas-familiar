@@ -1,7 +1,7 @@
 // Consultas y comandos de dominio sobre la base de datos.
 import { all, get, run, transaction } from './db.js';
 import { sugerir, sugeridoAnual } from './planAnual.js';
-import { inicioMes, inicioMesSig, claveMes, hoyISO, primeraCuotaPorCorte, activoEnMes, mesAnterior, saldoInicial, montoPrevisto, proyectarMeses, calendarioCuotas, estimarRendimiento, repartir, recalcularTrasAbono, interesDeAbono, vencimientoEnMes, proyectarPagosPrestamos } from './calc.js';
+import { inicioMes, inicioMesSig, claveMes, hoyISO, primeraCuotaPorCorte, activoEnMes, mesAnterior, saldoInicial, montoPrevisto, proyectarMeses, calendarioCuotas, estimarRendimiento, repartir, recalcularTrasAbono, interesDeAbono, vencimientoEnMes, proyectarPagosPrestamos, repartirPago, planearAbono } from './calc.js';
 
 // --- Personas ------------------------------------------------------------------
 export const personas = (soloActivas = true) =>
@@ -184,7 +184,15 @@ export function guardarMovimiento(x) {
   const v = [x.fecha, x.concepto_id, x.persona_id || null, x.monto, x.nota || null, x.cuenta_id || null];
   return transaction(() => {
     let id = x.id;
-    if (id && get('SELECT autoprestamo_id FROM movimientos WHERE id=?', [id])?.autoprestamo_id) v[5] = null; // pagado con un autopréstamo: no sale de ninguna cuenta
+    const previo = id ? get('SELECT autoprestamo_id, pago_id, concepto_id FROM movimientos WHERE id=?', [id]) : null;
+    if (previo?.autoprestamo_id) v[5] = null; // pagado con un autopréstamo: no sale de ninguna cuenta
+    if (previo && Number(x.concepto_id) !== previo.concepto_id && abonoDeMovimiento(id)) throw new Error('Es un abono a la tarjeta: no se puede cambiar el concepto.');
+    if (previo?.pago_id) {
+      if (Number(x.concepto_id) !== previo.concepto_id) throw new Error('Es parte de un pago dividido entre cuentas: no se puede cambiar el concepto.');
+      // las partes de un pago comparten fecha
+      run('UPDATE movimientos SET fecha=? WHERE pago_id=?', [x.fecha, previo.pago_id]);
+      run('UPDATE cajas_movs SET fecha=? WHERE movimiento_id IN (SELECT id FROM movimientos WHERE pago_id=?)', [x.fecha, previo.pago_id]);
+    }
     if (id) run(`UPDATE movimientos SET fecha=?, concepto_id=?, persona_id=?, monto=?, nota=?, cuenta_id=? WHERE id=?`, [...v, id]);
     else id = run(`INSERT INTO movimientos (fecha, concepto_id, persona_id, monto, nota, cuenta_id, creado_en) VALUES (?,?,?,?,?,?,?)`, [...v, ahoraISO()]);
     sincronizarCajaDelMovimiento(id, x);
@@ -208,9 +216,18 @@ function sincronizarCajaDelMovimiento(id, x) {
 /**
  * Quita un movimiento. Si pagaba cuotas de un autopréstamo, también se quitan los aportes que esas cuotas
  * hicieron a las cajas y el préstamo vuelve a quedar activo (las cuotas de tarjeta se reabren solas por la FK).
+ * Si es parte de un pago dividido entre cuentas, se quitan todas las partes.
  */
 export function eliminarMovimiento(id) {
   transaction(() => {
+    const pago = get('SELECT pago_id FROM movimientos WHERE id=?', [id])?.pago_id;
+    // un abono o ajuste ligado a este pago devuelve las cuotas a como estaban
+    for (const a of all('SELECT * FROM abonos_tarjeta WHERE movimiento_id=? ORDER BY id DESC', [pago ?? id])) revertirAbonoTarjeta(a);
+    if (pago) {
+      run('DELETE FROM cajas_movs WHERE movimiento_id IN (SELECT id FROM movimientos WHERE pago_id=?)', [pago]);
+      run('DELETE FROM movimientos WHERE pago_id=?', [pago]);
+      return;
+    }
     const abono = get('SELECT * FROM abonos_prestamo WHERE movimiento_id=?', [id]);
     if (abono) revertirAbono(abono);
     const prestamos = all('SELECT DISTINCT prestamo_id FROM cuotas WHERE movimiento_id=?', [id]);
@@ -228,6 +245,11 @@ export const ejecutadoPorConcepto = (anio, mes) => all(
   `SELECT c.id, c.nombre, c.grupo, c.categoria, SUM(m.monto) AS total FROM movimientos m
      JOIN conceptos c ON c.id = m.concepto_id
     WHERE m.fecha >= ? AND m.fecha < ? GROUP BY c.id ORDER BY c.grupo, c.nombre`, [inicioMes(anio, mes), inicioMesSig(anio, mes)]);
+
+/** Las partes del pago dividido al que pertenece el movimiento ([] si no está dividido), la principal primero. */
+export const partesDelPago = (id) => all(
+  `SELECT m.id, m.monto, cu.nombre AS cuenta FROM movimientos m LEFT JOIN cuentas cu ON cu.id = m.cuenta_id
+    WHERE m.pago_id = (SELECT pago_id FROM movimientos WHERE id = ?) ORDER BY m.id`, [id]);
 
 /** Gasto del mes pagado con autopréstamos: cuenta en el presupuesto, pero no salió de las cuentas (no baja el saldo). */
 export const financiadoMes = (anio, mes) => get(
@@ -266,6 +288,18 @@ export function gastosMes(anio, mes) {
                FROM tarjetas t JOIN compras_tarjeta ct ON ct.tarjeta_id = t.id JOIN cuotas_tarjeta q ON q.compra_id = ct.id
                JOIN movimientos m ON m.id = q.movimiento_id
               WHERE t.concepto_id = c.id AND m.fecha >= ? AND m.fecha < ?) AS cubre_otros_pagado,
+            (SELECT SUM(ac.capital * cc.monto / ct.monto) FROM compras_cubre cc JOIN compras_tarjeta ct ON ct.id = cc.compra_id
+               JOIN abonos_tarjeta_compras ac ON ac.compra_id = ct.id JOIN abonos_tarjeta a ON a.id = ac.abono_id
+               JOIN movimientos m ON m.id = a.movimiento_id
+              WHERE cc.concepto_id = c.id AND m.fecha >= ? AND m.fecha < ?) AS cubierto_abono,
+            (SELECT SUM(ac.capital * (SELECT COALESCE(SUM(cc.monto), 0) FROM compras_cubre cc WHERE cc.compra_id = ct.id) / ct.monto)
+               FROM tarjetas t JOIN compras_tarjeta ct ON ct.tarjeta_id = t.id
+               JOIN abonos_tarjeta_compras ac ON ac.compra_id = ct.id JOIN abonos_tarjeta a ON a.id = ac.abono_id
+               JOIN movimientos m ON m.id = a.movimiento_id
+              WHERE t.concepto_id = c.id AND m.fecha >= ? AND m.fecha < ?) AS cubre_otros_abono,
+            (SELECT SUM(CASE WHEN q.movimiento_id IS NULL THEN q.valor ELSE 0 END) FROM tarjetas t
+               JOIN compras_tarjeta ct ON ct.tarjeta_id = t.id JOIN cuotas_tarjeta q ON q.compra_id = ct.id
+              WHERE t.concepto_id = c.id AND q.anio = ? AND q.mes = ?) AS cuotas_pend,
             COALESCE(e.total, 0) AS ejecutado, COALESCE(e.n, 0) AS n_mov
        FROM conceptos c
        LEFT JOIN personas p ON p.id = c.responsable_id
@@ -274,11 +308,12 @@ export function gastosMes(anio, mes) {
        LEFT JOIN presupuesto pr ON pr.concepto_id = c.id AND pr.anio = ? AND pr.mes = ?
       WHERE c.tipo IN ('gasto_fijo', 'gasto_variable')
       ORDER BY c.grupo, c.nombre`,
-    [anio, mes, claveMes(anio, mes), anio, mes, ini, sig, anio, mes, ini, sig, ini, sig, anio, mes],
+    [anio, mes, claveMes(anio, mes), anio, mes, ini, sig, anio, mes, ini, sig, ini, sig, ini, sig, anio, mes, ini, sig, anio, mes],
   ).map((f) => ({
     ...f, cubierto: f.cubierto_tarjeta || 0, previsto: montoPrevisto(f, anio, mes),
     // lo que cubren cuotas de tarjeta ya pagadas se ejecuta en el concepto cubierto y se descuenta de «Tarjeta X» (el dinero cuenta una vez)
-    ejecutado: Math.round((f.ejecutado + (f.cubierto_pagado || 0) - (f.cubre_otros_pagado || 0)) * 100) / 100,
+    ejecutado: Math.round((f.ejecutado + (f.cubierto_pagado || 0) + (f.cubierto_abono || 0)
+      - (f.cubre_otros_pagado || 0) - (f.cubre_otros_abono || 0)) * 100) / 100,
   }));
 }
 
@@ -546,6 +581,8 @@ export const cuotasPagadas = (tarjetaId, limite = 50) => all(
 export function comprasTarjeta(tarjetaId, orden = 'registro') {
   const compras = all(
   `SELECT ct.*, COUNT(q.id) AS n, COALESCE(SUM(q.movimiento_id IS NOT NULL), 0) AS pagadas, SUM(q.valor) AS total,
+          (SELECT COALESCE(SUM(capital), 0) FROM abonos_tarjeta_compras WHERE compra_id = ct.id) AS abonado,
+          EXISTS (SELECT 1 FROM abonos_tarjeta_compras WHERE compra_id = ct.id) AS con_abonos,
           COALESCE(SUM(CASE WHEN q.movimiento_id IS NOT NULL THEN q.capital END), 0) AS capital_pagado,
           MIN(CASE WHEN q.movimiento_id IS NULL THEN q.anio * 100 + q.mes END) AS proxima, MAX(q.anio * 100 + q.mes) AS ultima
      FROM compras_tarjeta ct LEFT JOIN cuotas_tarjeta q ON q.compra_id = ct.id
@@ -681,8 +718,11 @@ export function actualizarCompra({ id, fecha, descripcion, monto, num_cuotas, ta
   const pend = cuotas.filter((q) => q.movimiento_id === null);
 
   let base = monto, cuantas = n, anio, mes;
-  if (pagadas.length) {
-    const capitalPagado = pagadas.reduce((t, q) => t + q.capital, 0);
+  const abonado = get('SELECT COALESCE(SUM(capital), 0) AS t FROM abonos_tarjeta_compras WHERE compra_id=?', [id]).t;
+  const conAbonos = !!get('SELECT 1 AS x FROM abonos_tarjeta_compras WHERE compra_id=?', [id]);
+  if (conAbonos && !cuotas.length) throw new Error('La compra quedó saldada con un abono; para cambiarla, deshaz primero el abono.');
+  if (pagadas.length || conAbonos) {
+    const capitalPagado = pagadas.reduce((t, q) => t + q.capital, 0) + abonado;
     base = monto - capitalPagado;
     if (!(base > 0)) throw new Error(`El monto debe ser mayor que el capital ya pagado (${Math.round(capitalPagado).toLocaleString('es-CO')}).`);
     cuantas = n - pagadas.length;
@@ -693,30 +733,45 @@ export function actualizarCompra({ id, fecha, descripcion, monto, num_cuotas, ta
     [anio, mes] = (primera || fecha).split('-').map(Number);
   }
   const nuevas = calendarioCuotas({ monto: base, cuotas: cuantas, tasaMensual: tasa_mensual, anio, mes });
-  // si se pagó una cuota fuera de orden, las pendientes saltan esos meses para no repetir mes en la misma compra
-  const ocupados = new Set(pagadas.map((q) => claveMes(q.anio, q.mes)));
-  let a = anio, m = mes;
-  for (const q of nuevas) {
-    while (ocupados.has(claveMes(a, m))) ({ anio: a, mes: m } = m === 12 ? { anio: a + 1, mes: 1 } : { anio: a, mes: m + 1 });
-    q.anio = a; q.mes = m;
-    ({ anio: a, mes: m } = m === 12 ? { anio: a + 1, mes: 1 } : { anio: a, mes: m + 1 });
-  }
+  saltarMeses(nuevas, pagadas, anio, mes);
 
   transaction(() => {
     run('UPDATE compras_tarjeta SET fecha=?, descripcion=?, monto=?, num_cuotas=?, tasa_mensual=? WHERE id=?', [fecha, descripcion.trim(), monto, n, tasa_mensual, id]);
     if (lista) guardarCubre(id, lista);
-    nuevas.forEach((q, i) => {
-      if (pend[i]) run('UPDATE cuotas_tarjeta SET anio=?, mes=?, capital=?, interes=?, valor=? WHERE id=?', [q.anio, q.mes, q.capital, q.interes, q.valor, pend[i].id]);
-      else run('INSERT INTO cuotas_tarjeta (compra_id, numero, anio, mes, capital, interes, valor) VALUES (?,?,?,?,?,?,?)', [id, 0, q.anio, q.mes, q.capital, q.interes, q.valor]);
-    });
-    pend.slice(nuevas.length).forEach((q) => run('DELETE FROM cuotas_tarjeta WHERE id=?', [q.id]));
-    // los números de cuota siguen el orden cronológico
-    all('SELECT id FROM cuotas_tarjeta WHERE compra_id=? ORDER BY anio, mes, numero, id', [id])
-      .forEach((q, i) => run('UPDATE cuotas_tarjeta SET numero=? WHERE id=?', [i + 1, q.id]));
+    reemplazarPendientes(id, pend, nuevas);
+    renumerar(id);
   });
 }
 
+/** Reparte los meses de `nuevas` desde (anio, mes), saltando los de cuotas ya pagadas (no se repite mes en la compra). */
+function saltarMeses(nuevas, pagadas, anio, mes) {
+  const ocupados = new Set(pagadas.map((q) => claveMes(q.anio, q.mes)));
+  const sig = (a, m) => (m === 12 ? [a + 1, 1] : [a, m + 1]);
+  let a = anio, m = mes;
+  for (const q of nuevas) {
+    while (ocupados.has(claveMes(a, m))) [a, m] = sig(a, m);
+    q.anio = a; q.mes = m;
+    [a, m] = sig(a, m);
+  }
+}
+
+/** Las cuotas pendientes se actualizan en su sitio (conservan su id); sobran o faltan al final. */
+function reemplazarPendientes(compraId, pend, nuevas) {
+  nuevas.forEach((q, i) => {
+    if (pend[i]) run('UPDATE cuotas_tarjeta SET anio=?, mes=?, capital=?, interes=?, valor=? WHERE id=?', [q.anio, q.mes, q.capital, q.interes, q.valor, pend[i].id]);
+    else run('INSERT INTO cuotas_tarjeta (compra_id, numero, anio, mes, capital, interes, valor) VALUES (?,?,?,?,?,?,?)', [compraId, 0, q.anio, q.mes, q.capital, q.interes, q.valor]);
+  });
+  pend.slice(nuevas.length).forEach((q) => run('DELETE FROM cuotas_tarjeta WHERE id=?', [q.id]));
+}
+
+/** Los números de cuota siguen el orden cronológico. */
+function renumerar(compraId) {
+  all('SELECT id FROM cuotas_tarjeta WHERE compra_id=? ORDER BY anio, mes, numero, id', [compraId])
+    .forEach((q, i) => run('UPDATE cuotas_tarjeta SET numero=? WHERE id=?', [i + 1, q.id]));
+}
+
 export function eliminarCompra(id) {
+  if (get('SELECT 1 AS x FROM abonos_tarjeta_compras WHERE compra_id=?', [id])) throw new Error('La compra tiene abonos o ajustes; deshazlos antes de quitarla.');
   if (get('SELECT COUNT(*) AS n FROM cuotas_tarjeta WHERE compra_id=? AND movimiento_id IS NOT NULL', [id]).n) {
     throw new Error('La compra ya tiene cuotas pagadas; no se puede quitar.');
   }
@@ -726,19 +781,164 @@ export function eliminarCompra(id) {
 /**
  * Paga las cuotas elegidas con UN movimiento por la suma (así entra a los registros del mes y a la cuenta).
  * Si luego se borra ese movimiento, las cuotas vuelven a quedar pendientes.
+ * Con `otras` ([{cuenta_id, monto}]) el pago sale de varias cuentas: un movimiento por cuenta, unidos por `pago_id`;
+ * `cuenta_id` pone el resto y las cuotas apuntan a su movimiento.
  */
-export function pagarCuotas({ ids, fecha, concepto_id, cuenta_id, persona_id, nota }) {
+export function pagarCuotas({ ids, fecha, concepto_id, cuenta_id, persona_id, nota, otras = [] }) {
   if (!ids.length) throw new Error('Selecciona al menos una cuota.');
   return transaction(() => {
     const marcas = ids.map(() => '?').join(',');
     const filas = all(`SELECT id, valor FROM cuotas_tarjeta WHERE id IN (${marcas}) AND movimiento_id IS NULL`, ids);
     if (filas.length !== ids.length) throw new Error('Alguna de las cuotas ya fue pagada. Recarga la vista.');
     const total = filas.reduce((s, f) => s + f.valor, 0);
-    const movimiento = guardarMovimiento({ fecha, concepto_id, cuenta_id, persona_id, monto: total, nota });
+    const movimiento = registrarPago({ total, fecha, concepto_id, cuenta_id, persona_id, nota, otras });
     run(`UPDATE cuotas_tarjeta SET movimiento_id=? WHERE id IN (${marcas})`, [movimiento, ...ids]);
     return { movimiento, total };
   });
 }
+
+/** El movimiento de un pago o, si sale de varias cuentas, uno por cuenta con el mismo `pago_id`. Devuelve el principal. */
+function registrarPago({ total, fecha, concepto_id, cuenta_id, persona_id, nota, otras = [] }) {
+  const { partes, error } = repartirPago(total, cuenta_id, otras);
+  if (error) throw new Error(error);
+  const ids = partes.map((p, i) => guardarMovimiento({ fecha, concepto_id, persona_id, cuenta_id: p.cuenta_id, monto: p.monto,
+    nota: partes.length > 1 ? `${nota ? `${nota} · ` : ''}parte ${i + 1} de ${partes.length}` : nota }));
+  if (ids.length > 1) run(`UPDATE movimientos SET pago_id=? WHERE id IN (${ids.map(() => '?').join(',')})`, [ids[0], ...ids]);
+  return ids[0];
+}
+
+// --- Abonos a tarjeta y ajustes al extracto ------------------------------------------------
+/** Compras de la tarjeta con cuotas sin pagar, con la forma que pide `calc.planearAbono`. */
+export function comprasConPendientes(tarjetaId) {
+  const pend = cuotasPendientes(tarjetaId);
+  return all('SELECT * FROM compras_tarjeta WHERE tarjeta_id=? ORDER BY fecha, id', [tarjetaId])
+    .map((c) => ({ ...c, pendientes: pend.filter((q) => q.compra_id === c.id) })).filter((c) => c.pendientes.length);
+}
+
+const cuotasDe = (compraId) => all('SELECT * FROM cuotas_tarjeta WHERE compra_id=? ORDER BY anio, mes, numero, id', [compraId]);
+
+/**
+ * Anota un abono o ajuste: guarda las cuotas pendientes de las compras antes y después de `cambiar()` (para deshacerlo)
+ * y cuánto capital bajó cada una sin pasar por una cuota pagada.
+ */
+function anotarAbono(datos, porCompra, cambiar) {
+  const antes = porCompra.flatMap((p) => cuotasDe(p.compra_id).filter((q) => q.movimiento_id === null));
+  const previas = new Set(antes.map((q) => q.id));
+  cambiar();
+  porCompra.forEach((p) => {
+    renumerar(p.compra_id);
+    run('UPDATE compras_tarjeta SET num_cuotas=(SELECT COUNT(*) FROM cuotas_tarjeta WHERE compra_id=?) WHERE id=?', [p.compra_id, p.compra_id]);
+  });
+  const despues = porCompra.flatMap((p) => cuotasDe(p.compra_id).filter((q) => q.movimiento_id === null || previas.has(q.id)));
+  const { tarjeta_id, movimiento_id = null, fecha, tipo, efecto = null, monto = 0, cargos = 0, enlazado = 0 } = datos;
+  const id = run(`INSERT INTO abonos_tarjeta (tarjeta_id, movimiento_id, fecha, tipo, efecto, monto, cargos, enlazado, antes, despues) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    [tarjeta_id, movimiento_id, fecha, tipo, efecto, monto, cargos, enlazado, JSON.stringify(antes), JSON.stringify(despues)]);
+  porCompra.forEach((p) => run('INSERT INTO abonos_tarjeta_compras (abono_id, compra_id, capital) VALUES (?,?,?)', [id, p.compra_id, p.capital]));
+  return id;
+}
+
+/** Abono a la tarjeta (ver `calc.planearAbono`): un movimiento por cuenta y las cuotas rehechas, todo o nada. */
+export function abonarTarjeta({ tarjeta_id, fecha, monto, cargos = 0, pagarMes = true, efecto = 'plazo', destino = [], cuenta_id, otras, nota }) {
+  const t = get('SELECT * FROM tarjetas WHERE id=?', [tarjeta_id]);
+  if (!t) throw new Error('Tarjeta no encontrada.');
+  return transaction(() => {
+    const plan = planearAbono({ compras: comprasConPendientes(tarjeta_id), fecha, monto, cargos, pagarMes, efecto, destino });
+    if (plan.error) throw new Error(plan.error);
+    const movimiento = registrarPago({ total: monto, fecha, concepto_id: t.concepto_id, cuenta_id, otras, nota });
+    const id = anotarAbono({ tarjeta_id, movimiento_id: movimiento, fecha, tipo: 'abono', efecto, monto, cargos }, plan.porCompra, () => {
+      for (const p of plan.porCompra) {
+        const quedan = new Map(p.despues.map((q) => [q.id, q]));
+        for (const q of cuotasDe(p.compra_id).filter((x) => x.movimiento_id === null)) {
+          const n = quedan.get(q.id);
+          if (!n) run('DELETE FROM cuotas_tarjeta WHERE id=?', [q.id]);
+          else run('UPDATE cuotas_tarjeta SET capital=?, interes=?, valor=?, movimiento_id=? WHERE id=?',
+            [n.capital, n.interes, n.valor, p.pagar.includes(q.id) ? movimiento : null, q.id]);
+        }
+      }
+    });
+    return { id, movimiento };
+  });
+}
+
+/** Movimientos de la tarjeta que no pagan cuotas ni vienen de «Abonar»: candidatos a ser un abono ya registrado. */
+export const movimientosEnlazables = (tarjetaId) => all(
+  `SELECT m.id, m.fecha, m.monto, cu.nombre AS cuenta FROM movimientos m JOIN tarjetas t ON t.concepto_id = m.concepto_id
+     LEFT JOIN cuentas cu ON cu.id = m.cuenta_id
+    WHERE t.id = ? AND NOT EXISTS (SELECT 1 FROM cuotas_tarjeta q WHERE q.movimiento_id IN (m.id, m.pago_id))
+      AND NOT EXISTS (SELECT 1 FROM abonos_tarjeta a WHERE a.movimiento_id IN (m.id, m.pago_id) AND a.enlazado = 0)
+    ORDER BY m.fecha DESC, m.id DESC LIMIT 30`, [tarjetaId]);
+
+/**
+ * Deja una compra como dice el extracto: `capital` que falta en `num_cuotas` cuotas desde el mes `primera` (AAAA-MM; sin él,
+ * el de la próxima pendiente). No crea movimientos; `movimiento_id` enlaza un abono que ya estaba registrado.
+ */
+export function ajustarCompra({ compra_id, fecha, capital, num_cuotas, primera, movimiento_id = null }) {
+  const c = get('SELECT * FROM compras_tarjeta WHERE id=?', [compra_id]);
+  if (!c) throw new Error('Compra no encontrada.');
+  if (!(capital >= 0)) throw new Error('El capital que falta no es válido.');
+  const n = Math.round(num_cuotas);
+  if (capital > 0 && !(n >= 1 && n <= 120)) throw new Error('Las cuotas deben ser entre 1 y 120.');
+  const cuotas = cuotasDe(compra_id);
+  const pend = cuotas.filter((q) => q.movimiento_id === null);
+  if (!pend.length && !(capital > 0)) throw new Error('Esa compra ya no tiene saldo.');
+  let movimiento = null;
+  if (movimiento_id) {
+    movimiento = movimientosEnlazables(c.tarjeta_id).find((m) => m.id === movimiento_id);
+    if (!movimiento) throw new Error('Ese movimiento no se puede enlazar.');
+    movimiento_id = get('SELECT COALESCE(pago_id, id) AS id FROM movimientos WHERE id=?', [movimiento_id]).id;
+  }
+  const ref = primera || (pend[0] ? claveMes(pend[0].anio, pend[0].mes) : fecha.slice(0, 7));
+  const [anio, mes] = ref.split('-').map(Number);
+  const nuevas = capital > 0 ? calendarioCuotas({ monto: capital, cuotas: n, tasaMensual: c.tasa_mensual, anio, mes }) : [];
+  saltarMeses(nuevas, cuotas.filter((q) => q.movimiento_id !== null), anio, mes);
+  const bajo = Math.round((pend.reduce((t, q) => t + q.capital, 0) - capital) * 100) / 100;
+  return anotarAbono({ tarjeta_id: c.tarjeta_id, movimiento_id, fecha: movimiento?.fecha ?? fecha, tipo: 'ajuste', monto: movimiento?.monto ?? 0, enlazado: movimiento ? 1 : 0 },
+    [{ compra_id, capital: bajo }], () => reemplazarPendientes(compra_id, pend, nuevas));
+}
+
+/** Devuelve las cuotas a como estaban antes del abono. Solo si nada las cambió después. */
+function revertirAbonoTarjeta(a) {
+  if (get(`SELECT 1 AS x FROM abonos_tarjeta_compras x JOIN abonos_tarjeta_compras y ON y.compra_id = x.compra_id
+            WHERE x.abono_id = ? AND y.abono_id > ?`, [a.id, a.id])) {
+    throw new Error('Hay abonos o ajustes posteriores sobre esas compras: deshazlos primero.');
+  }
+  const antes = JSON.parse(a.antes), despues = JSON.parse(a.despues);
+  const campos = ['anio', 'mes', 'capital', 'interes', 'valor', 'movimiento_id'];
+  for (const q of despues) {
+    const actual = get('SELECT * FROM cuotas_tarjeta WHERE id=?', [q.id]);
+    if (!actual || campos.some((k) => actual[k] !== q[k])) {
+      throw new Error('Las cuotas cambiaron después de este abono (un pago o una edición): deshaz primero eso.');
+    }
+  }
+  const compras = all('SELECT compra_id FROM abonos_tarjeta_compras WHERE abono_id=?', [a.id]).map((x) => x.compra_id);
+  for (const q of [...despues, ...antes]) run('DELETE FROM cuotas_tarjeta WHERE id=?', [q.id]);
+  for (const q of antes) {
+    run('INSERT INTO cuotas_tarjeta (id, compra_id, numero, anio, mes, capital, interes, valor) VALUES (?,?,?,?,?,?,?,?)',
+      [q.id, q.compra_id, q.numero, q.anio, q.mes, q.capital, q.interes, q.valor]);
+  }
+  run('DELETE FROM abonos_tarjeta WHERE id=?', [a.id]);
+  for (const id of compras) {
+    renumerar(id);
+    run('UPDATE compras_tarjeta SET num_cuotas=(SELECT COUNT(*) FROM cuotas_tarjeta WHERE compra_id=?) WHERE id=?', [id, id]);
+  }
+}
+
+/** Deshace un abono o ajuste. El movimiento creado por «Abonar» se quita; uno que ya existía se conserva. */
+export function deshacerAbono(id) {
+  const a = get('SELECT * FROM abonos_tarjeta WHERE id=?', [id]);
+  if (!a) throw new Error('Abono no encontrado.');
+  if (a.movimiento_id && !a.enlazado) eliminarMovimiento(a.movimiento_id);
+  else transaction(() => revertirAbonoTarjeta(a));
+}
+
+/** El abono o ajuste ligado a un movimiento (o al pago dividido del que es parte), o null. */
+export const abonoDeMovimiento = (id) => get(
+  `SELECT a.id, a.tipo, a.enlazado FROM abonos_tarjeta a JOIN movimientos m ON a.movimiento_id IN (m.id, m.pago_id) WHERE m.id = ? LIMIT 1`, [id]);
+
+export const abonosTarjeta = (tarjetaId) => all(
+  `SELECT a.id, a.fecha, a.tipo, a.efecto, a.monto, a.cargos, GROUP_CONCAT(ct.descripcion, ', ') AS compras, SUM(x.capital) AS capital
+     FROM abonos_tarjeta a LEFT JOIN abonos_tarjeta_compras x ON x.abono_id = a.id LEFT JOIN compras_tarjeta ct ON ct.id = x.compra_id
+    WHERE a.tarjeta_id = ? GROUP BY a.id ORDER BY a.id DESC`, [tarjetaId]);
 
 // --- Resumen anual -------------------------------------------------------------------
 /**
@@ -1197,7 +1397,7 @@ export const eliminarHoja = (id) => { run('DELETE FROM hojas WHERE id=?', [id]);
  */
 export function borrarTodo() {
   // De las tablas que apuntan a otras hacia las referenciadas, para respetar las claves foráneas.
-  const tablas = ['cajas_movs', 'abonos_prestamo', 'cuotas_tarjeta', 'compras_cubre', 'compras_tarjeta', 'tarjetas', 'cuotas', 'autoprestamos_origen', 'autoprestamos',
+  const tablas = ['cajas_movs', 'abonos_prestamo', 'abonos_tarjeta_compras', 'abonos_tarjeta', 'cuotas_tarjeta', 'compras_cubre', 'compras_tarjeta', 'tarjetas', 'cuotas', 'autoprestamos_origen', 'autoprestamos',
     'cajas_tasas', 'cajas_ahorro', 'cuentas_saldos', 'movimientos', 'ingresos', 'presupuesto', 'saldos_mes', 'cuentas',
     'conceptos', 'personas', 'grupos', 'config', 'hojas'];
   transaction(() => {

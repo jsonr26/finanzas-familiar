@@ -11,7 +11,12 @@ describe('db', () => {
     const bytes = exportBytes();
     await openDatabase(bytes);
     expect(get('SELECT nombre FROM conceptos').nombre).toBe('Arriendo');
-    expect(get('PRAGMA user_version').user_version).toBe(21);
+    expect(get('PRAGMA user_version').user_version).toBe(23);
+  });
+  it('las claves foráneas siguen activas después de exportar (guardar)', async () => {
+    await openDatabase(null);
+    exportBytes();
+    expect(get('PRAGMA foreign_keys').foreign_keys).toBe(1);
   });
   it('bloquea escrituras en solo lectura', async () => {
     await openDatabase(null);

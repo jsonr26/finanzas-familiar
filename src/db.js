@@ -33,7 +33,11 @@ function migrate() {
 
 export const setReadonly = (v) => { readonly = v; };
 export const isReadonly = () => readonly;
-export const exportBytes = () => db.export();
+export function exportBytes() {
+  const bytes = db.export();
+  db.run('PRAGMA foreign_keys = ON'); // export() reabre la base y apaga las claves foráneas
+  return bytes;
+}
 export const onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
 
 export function all(sql, params = []) {
