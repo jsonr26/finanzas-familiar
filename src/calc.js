@@ -642,3 +642,24 @@ export function planearAbono({ compras, fecha, monto, cargos = 0, pagarMes = tru
   })).filter((p) => p.pagar.length || p.capital > 0);
   return { ...info, error: porCompra.length || cargos > 0 ? null : 'El abono no cambia ninguna cuota.', porCompra };
 }
+
+/**
+ * Las cuotas pendientes de una tarjeta agrupadas por compra, mirando desde el mes `clave` (AAAA-MM): por cada una lo
+ * vencido (meses anteriores), lo de ese mes y el total que falta; primero las de más vencido. `aPagar` son los ids de lo
+ * vencido y del mes o, si no debe nada todavía, el de su próxima cuota. `cuotas` en orden, como llegan.
+ */
+export function agruparPorCompra(cuotas, clave) {
+  const grupos = new Map();
+  for (const q of cuotas) {
+    const g = grupos.get(q.compra_id) ?? { compra_id: q.compra_id, descripcion: q.descripcion, fecha_compra: q.fecha_compra,
+      cuotas: [], vencido: 0, nVencidas: 0, delMes: 0, deuda: 0, interes: 0, aPagar: [] };
+    const k = claveMes(q.anio, q.mes);
+    g.cuotas.push(q);
+    g.deuda += q.valor; g.interes += q.interes;
+    if (k < clave) { g.vencido += q.valor; g.nVencidas++; } else if (k === clave) g.delMes += q.valor;
+    if (k <= clave) g.aPagar.push(q.id);
+    grupos.set(q.compra_id, g);
+  }
+  return [...grupos.values()].map((g) => ({ ...g, aPagar: g.aPagar.length ? g.aPagar : [g.cuotas[0].id] }))
+    .sort((a, b) => b.vencido - a.vencido || b.delMes - a.delMes || a.descripcion.localeCompare(b.descripcion));
+}

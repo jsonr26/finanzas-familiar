@@ -7,6 +7,7 @@ import {
   neto, parseMonto, sumarPor, inicioMesSig, describirPago,
   saldoInicial, aplicaEnMes, montoPrevisto, estadoPresupuesto, pendientesDePago, mesAnterior, sumarDias, proyectarMeses, calendarioCuotas, tasaVigente, estimarRendimiento, repartir, proyectarPagosPrestamos, seleccionarCuotasMes, cubiertosConTarjeta, activoEnMes, frecuenciaDe, desdeFrecuencia, eaAMensual, mensualAEa, formatearEntrada,
 } from '../src/calc.js';
+import { agruparPorCompra } from '../src/calc.js';
 
 describe('calc', () => {
   it('neto = ingresos - descuentos', () => {
@@ -515,4 +516,15 @@ it('interesDeAbono: un mes de interés sobre lo abonado, en pesos enteros', () =
   expect(interesDeAbono(333_333, 0.0212)).toBe(7_067);
   expect(interesDeAbono(500_000, 0)).toBe(0);
   expect(interesDeAbono(null, 0.02)).toBe(0);
+});
+
+describe('agruparPorCompra', () => {
+  const q = (id, compra_id, mes, valor) => ({ id, compra_id, descripcion: `C${compra_id}`, anio: 2026, mes, valor, interes: 0 });
+  it('suma vencido, del mes y deuda, y ordena por lo vencido', () => {
+    const r = agruparPorCompra([q(1, 1, 10, 100), q(2, 2, 12, 50), q(3, 1, 12, 100), q(4, 1, 12 + 0, 0), q(5, 2, 12, 0)], '2026-12');
+    expect(r.map((g) => [g.compra_id, g.vencido, g.nVencidas, g.delMes, g.deuda])).toEqual([[1, 100, 1, 100, 200], [2, 0, 0, 50, 50]]);
+  });
+  it('sin nada por pagar todavía, lo que se marca es la próxima cuota', () => {
+    expect(agruparPorCompra([q(1, 1, 11, 10), q(2, 1, 12, 10)], '2026-10')[0].aPagar).toEqual([1]);
+  });
 });

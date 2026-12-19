@@ -143,6 +143,8 @@ dialog.modal h3 { font-size:18px; margin-bottom:16px; }
 /* Tarjetas y cuentas */
 .kpis-chicos { grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); }
 tr.vencida td:nth-child(2) { color:var(--bad); font-weight:600; }
+tr.sub td { font-size:13px; }
+tr.sub label { display:inline-flex; gap:6px; align-items:center; padding-left:18px; cursor:pointer; }
 .barra-pago { display:flex; gap:12px; align-items:center; padding:12px 4px 0; position:sticky; bottom:0; background:var(--card); border-top:1px solid var(--line); margin-top:8px; }
 .barra-pago .sp { flex:1; }
 button:disabled { opacity:.45; cursor:not-allowed; }

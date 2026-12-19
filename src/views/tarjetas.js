@@ -1,5 +1,5 @@
 import * as repo from '../repo.js';
-import { cop, parseMonto, hoyISO, MESES, claveMes, calendarioCuotas, primeraCuotaPorCorte, mensualAEa, vencimientoEnMes, repartirPago, planearAbono, EFECTOS_ABONO } from '../calc.js';
+import { cop, parseMonto, hoyISO, MESES, claveMes, calendarioCuotas, primeraCuotaPorCorte, mensualAEa, vencimientoEnMes, repartirPago, planearAbono, EFECTOS_ABONO, agruparPorCompra } from '../calc.js';
 import { esc, el, formulario, confirmar, alerta, intentar } from '../ui.js';
 import { periodo } from '../periodo.js';
 import { PALETA, NOMBRE_COLOR } from '../colores.js';
@@ -10,6 +10,8 @@ const seleccion = new Set();
 const verPagadas = new Set(); // tarjetas con el historial de pagos desplegado
 const verCompras = new Set(); // tarjetas con la lista de compras desplegada
 const verAbonos = new Set();  // tarjetas con los abonos y ajustes desplegados
+const verGrupos = new Set();  // compras con sus cuotas desplegadas en la vista «Por compra»
+let vistaCuotas = 'compra';   // 'compra' | 'mes'
 const ORDENES = [['registro', 'Últimas registradas'], ['fecha', 'Fecha de compra']];
 let ordenCompras = 'registro'; // orden de la lista de compras mientras la app esté abierta
 let abierta = null;           // id de la tarjeta cuyo detalle se está viendo (null = lista de tarjetas)
@@ -390,7 +392,12 @@ export async function pagarMesTarjeta(t, anio, mes, rerender) {
     vistaPrevia: (x) => {
       const lista = elegidas(x);
       if (!lista.length) return '<p class="muted">No hay cuotas seleccionadas.</p>';
-      return `<dl>${lista.map((q) => `<dt>${esc(q.descripcion)} · cuota ${q.numero}/${q.num_cuotas} <span class="muted">(${MESES[q.mes - 1]} ${q.anio})</span></dt><dd>${cop(q.valor)}</dd>`).join('')}
+      return `<dl>${agruparPorCompra(lista, clave).map((g) => {
+        const [a, b] = [g.cuotas[0], g.cuotas.at(-1)];
+        const detalle = g.cuotas.length === 1 ? `cuota ${a.numero}/${a.num_cuotas} <span class="muted">(${mesCorto(a.anio, a.mes)})</span>`
+          : `${g.cuotas.length} cuotas <span class="muted">(${mesCorto(a.anio, a.mes)} – ${mesCorto(b.anio, b.mes)})</span>`;
+        return `<dt>${esc(g.descripcion)} · ${detalle}</dt><dd>${cop(g.deuda)}</dd>`;
+      }).join('')}
         <dt><b>Total</b> · en «${esc(t.nombre)}»</dt><dd><b>${cop(suma(lista))}</b></dd></dl>${resumenReparto(x, suma(lista))}`;
     },
   });
@@ -448,6 +455,31 @@ export default {
       <td><span class="chip">${q.numero}/${q.num_cuotas}</span></td>
       <td class="num">${cop(q.capital)}</td><td class="num">${q.interes ? cop(q.interes) : '—'}</td><td class="num"><b>${cop(q.valor)}</b></td></tr>`;
 
+    const monto = (n) => (n ? cop(n) : '<span class="muted">—</span>');
+    const tablaPorCompra = (t, cubrePorCompra) => {
+      const grupos = agruparPorCompra(t.pendientes, clave);
+      const suma = (k) => grupos.reduce((s, g) => s + g[k], 0);
+      return `<table><thead><tr><th></th><th>Compra</th><th class="num">Vencido</th><th class="num">Este mes</th><th class="num">Total a pagar</th><th class="num">Deuda total</th></tr></thead>
+        <tbody>${grupos.map((g) => {
+          const abierto = verGrupos.has(g.compra_id);
+          return `<tr class="${g.vencido ? 'vencida' : ''}">
+            <td><input type="checkbox" data-g="${g.compra_id}" aria-label="Marcar lo que hay que pagar de ${esc(g.descripcion)}"></td>
+            <td><button type="button" class="link" data-abre="${g.compra_id}" aria-expanded="${abierto}">${abierto ? '▾' : '▸'} ${esc(g.descripcion)}</button>${etiquetaCubre(cubrePorCompra.get(g.compra_id))}</td>
+            <td class="num">${monto(g.vencido)}${g.nVencidas ? ` <span class="muted">(${g.nVencidas} c.)</span>` : ''}</td>
+            <td class="num">${monto(g.delMes)}</td><td class="num"><b>${monto(g.vencido + g.delMes)}</b></td>
+            <td class="num">${cop(g.deuda)}${g.interes ? ` <small class="muted">(${cop(g.interes)} interés)</small>` : ''}</td></tr>
+          ${g.cuotas.map((q) => {
+            const k = claveMes(q.anio, q.mes);
+            return `<tr class="sub ${k < clave ? 'vencida' : ''}" data-de="${g.compra_id}" ${abierto ? '' : 'hidden'}>
+              <td></td><td><label><input type="checkbox" data-q="${q.id}" ${seleccion.has(q.id) ? 'checked' : ''}> ${mesCorto(q.anio, q.mes)} <span class="chip">${q.numero}/${q.num_cuotas}</span>${k < clave ? ' <span class="muted">vencida</span>' : ''}</label></td>
+              <td class="num">${k < clave ? cop(q.valor) : ''}</td><td class="num">${k === clave ? cop(q.valor) : ''}</td><td></td>
+              <td class="num">${k > clave ? cop(q.valor) : ''}</td></tr>`;
+          }).join('')}`;
+        }).join('')}
+        <tr><td></td><td><b>Total</b></td><td class="num"><b>${monto(suma('vencido'))}</b></td><td class="num"><b>${monto(suma('delMes'))}</b></td>
+          <td class="num"><b>${monto(suma('vencido') + suma('delMes'))}</b></td><td class="num"><b>${cop(suma('deuda'))}</b></td></tr></tbody></table>`;
+    };
+
     const tarjetaHTML = (t) => {
       const delMes = delMesDe(t), pct = pctCupo(t);
       const compras = repo.comprasTarjeta(t.id, ordenCompras);
@@ -467,8 +499,9 @@ export default {
             <button class="link" data-excel="${t.id}">⬇ Descargar Excel</button></div></div>
         ${t.pendientes.length ? `<div class="fila"><button class="link" data-hasta="${t.id}">Seleccionar lo vencido hasta ${MESES[mes - 1].toLowerCase()}</button>
             <button class="link" data-ninguna="${t.id}">Quitar selección</button></div>
-          <table><thead><tr><th></th><th>Cobro</th><th>Compra</th><th>Cuota</th><th class="num">Capital</th><th class="num">Interés</th><th class="num">Valor</th></tr></thead>
-          <tbody>${t.pendientes.map((q) => cuotaFila(q, cubrePorCompra)).join('')}</tbody></table>
+          <div class="fichas"><span class="muted">Ver:</span>${[['compra', 'Por compra'], ['mes', 'Por mes']].map(([k, txt]) => `<button type="button" class="ficha ${k === vistaCuotas ? 'on' : ''}" aria-pressed="${k === vistaCuotas}" data-vista="${k}">${txt}</button>`).join('')}</div>
+          ${vistaCuotas === 'compra' ? tablaPorCompra(t, cubrePorCompra) : `<table><thead><tr><th></th><th>Cobro</th><th>Compra</th><th>Cuota</th><th class="num">Capital</th><th class="num">Interés</th><th class="num">Valor</th></tr></thead>
+          <tbody>${t.pendientes.map((q) => cuotaFila(q, cubrePorCompra)).join('')}</tbody></table>`}
           <div class="barra-pago"><span>Seleccionado: <b data-suma="${t.id}">$ 0</b> <small class="muted" data-n="${t.id}"></small></span><span class="sp"></span>
             <button class="secondary" data-edit data-cruzar="${t.id}" disabled title="Cruza las compras de las cuotas marcadas con un concepto por pagar">Cruzar con concepto</button>
             <button class="primary" data-edit data-pagar="${t.id}" disabled>Registrar pago</button></div>`
@@ -528,11 +561,35 @@ export default {
       node.querySelectorAll(`[data-t="${t.id}"] button[data-editar-compra]`).forEach((b) => (b.onclick = () => editarCompra(comprasDe.find((c) => c.id === Number(b.dataset.editarCompra)), rerender)));
       if (t.pendientes.length) {
         const sec = node.querySelector(`[data-t="${t.id}"]`);
+        const grupos = agruparPorCompra(t.pendientes, clave);
+        // la casilla de la compra queda marcada si está lo que hay que pagar; a medias, si solo hay algo marcado
+        const marcarGrupos = () => sec.querySelectorAll('input[data-g]').forEach((c) => {
+          const g = grupos.find((x) => x.compra_id === Number(c.dataset.g));
+          c.checked = g.aPagar.every((id) => seleccion.has(id));
+          c.indeterminate = !c.checked && g.cuotas.some((q) => seleccion.has(q.id));
+        });
         sec.querySelectorAll('input[data-q]').forEach((c) => (c.onchange = () => {
           const id = Number(c.dataset.q);
           if (c.checked) seleccion.add(id); else seleccion.delete(id);
+          marcarGrupos();
           actualizarSuma(t);
         }));
+        sec.querySelectorAll('input[data-g]').forEach((c) => (c.onchange = () => {
+          const g = grupos.find((x) => x.compra_id === Number(c.dataset.g));
+          if (c.checked) g.aPagar.forEach((id) => seleccion.add(id)); else g.cuotas.forEach((q) => seleccion.delete(q.id));
+          g.cuotas.forEach((q) => { const x = sec.querySelector(`input[data-q="${q.id}"]`); if (x) x.checked = seleccion.has(q.id); });
+          marcarGrupos();
+          actualizarSuma(t);
+        }));
+        sec.querySelectorAll('[data-abre]').forEach((b) => (b.onclick = () => {
+          const id = Number(b.dataset.abre), abrir = !verGrupos.has(id);
+          if (abrir) verGrupos.add(id); else verGrupos.delete(id);
+          b.setAttribute('aria-expanded', abrir);
+          b.textContent = `${abrir ? '▾' : '▸'} ${grupos.find((x) => x.compra_id === id).descripcion}`;
+          sec.querySelectorAll(`tr[data-de="${id}"]`).forEach((f) => { f.hidden = !abrir; });
+        }));
+        sec.querySelectorAll('[data-vista]').forEach((b) => (b.onclick = () => { vistaCuotas = b.dataset.vista; rerender(); }));
+        marcarGrupos();
         const marcar = (fn) => { t.pendientes.forEach((q) => (fn(q) ? seleccion.add(q.id) : seleccion.delete(q.id))); rerender(); };
         sec.querySelector(`[data-hasta="${t.id}"]`).onclick = () => marcar((q) => seleccion.has(q.id) || claveMes(q.anio, q.mes) <= clave);
         sec.querySelector(`[data-ninguna="${t.id}"]`).onclick = () => marcar(() => false);
